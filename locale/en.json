@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Novel Workshop",
+    "description": "Create or import novels inside DeepSeek Harness, keep source text, work notes and every saved draft, then open Novel Workshop from the left sidebar to read, edit, generate drafts and check the model and usage for each feature.",
+    "detail": "docs/DETAIL.md"
+  }
+}

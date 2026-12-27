@@ -1,0 +1,40 @@
+# Dependencies and generated build output
+node_modules/
+dist/
+build/
+coverage/
+.cache/
+
+# Local runtime state, logs and temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+.dsh/
+
+# Environment files, credentials and private configuration
+.env
+.env.*
+*.pem
+*.key
+secrets/
+
+# Real manuscripts, imported books, plugin data and personal archives never belong in source control
+/novel-workshop-data/
+/data/
+/works/
+/manuscripts/
+/apprentice-data/
+*.novel-data.json
+
+# Tests and internal planning notes are kept locally only
+/test/
+/NEXT.md
+/docs/Novel-Workshop-V2-Requirements.md
+/docs/Novel-Workshop-V2-Execution-Instructions.md
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

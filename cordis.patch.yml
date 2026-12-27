@@ -1,0 +1,4 @@
+- insert:
+    - id: novel-workshop:plugin
+      name: novel-workshop
+      config: {}

@@ -1,0 +1,34 @@
+{
+  "vendorFormatVersion": 1,
+  "readOnly": true,
+  "package": "@oh-story/dsh",
+  "packageVersion": "0.2.0",
+  "upstreamProject": "oh-story",
+  "upstreamReleaseVersion": "0.14.0",
+  "upstreamCommit": "7806f35843c1bd083f0d3f5c138e097f3564e47a",
+  "sourceTarball": {
+    "name": "@oh-story/dsh-0.2.0.tgz",
+    "sha256": "7f36898515cb4b430b3caa6e932174f16c8bd2ddc0b81ac2319c94f20de6eb4",
+    "originInWorkspace": "oh-story-eval/vendor/oh-story-dsh-0.2.0.tgz"
+  },
+  "pinnedSubset": [
+    "skills/**",
+    "roles/*.md",
+    "LICENSE.upstream",
+    "LICENSE",
+    "manifest.json",
+    "package.json"
+  ],
+  "excludedFromPackage": [
+    "lib/oh-story client/backend runtime",
+    "webServer/subagent plugin wiring",
+    "media APIs (TTS/image/video)",
+    "drama/game/video skills"
+  ],
+  "license": {
+    "dshPlugin": "MIT (worldwonderer)",
+    "ohStory": "MIT (oh-story-claudecode)",
+    "notice": "THIRD_PARTY_NOTICES.md at the plugin root"
+  },
+  "updatePolicy": "Explicit version bump only. Never auto-follow upstream. No S0 runtime code executes these assets."
+}

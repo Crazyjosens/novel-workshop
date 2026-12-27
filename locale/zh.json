@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "小说工作室",
+    "description": "在 DeepSeek Harness 中创建或导入小说，保留原文、作品资料与每次保存的草稿；可通过左侧小说工作室阅读、编辑、生成草稿，并查看各功能使用的模型与用量。",
+    "detail": "docs/DETAIL.md"
+  }
+}
