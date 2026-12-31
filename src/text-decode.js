@@ -79,20 +79,47 @@ export function decodeSourceBuffer(buffer, options = {}) {
     // No BOM: compare plausible decodings by a simple common-Chinese score
     // instead of trusting the first decoder that does not throw. UTF-16 is
     // only considered for even-length buffers.
-    const candidates = []
     const labels = ['gb18030', 'big5']
     if (encoding === 'utf-8' && body.length % 2 === 0) labels.unshift('utf-16le', 'utf-16be')
+    // Score candidates on a prefix that already covers the 20,000 characters
+    // used by scoreText, then decode the full buffer once with the winner.
+    const SAMPLE_BYTES = 131072
+    const sample = body.length > SAMPLE_BYTES ? body.subarray(0, SAMPLE_BYTES) : body
+    let best = null
     for (const label of labels) {
       try {
-        const decoded = tryDecode(body, label)
-        candidates.push({ label, text: decoded, score: scoreText(decoded) })
+        const decoder = new TextDecoder(label, { fatal: true })
+        const decoded = decoder.decode(sample, { stream: sample !== body })
+        const score = scoreText(decoded)
+        if (!best || score > best.score) best = { label, score }
       } catch {}
     }
-    if (candidates.length > 0) {
+    if (best) {
+      try {
+        text = tryDecode(body, best.label)
+        encoding = best.label
+      } catch {
+        best = null
+      }
+    }
+    if (!best) {
+      // A candidate can look valid on the sample and fail later; fall back to
+      // the full-buffer comparison so the chosen encoding stays identical.
+      const candidates = []
+      for (const label of labels) {
+        try {
+          const decoded = tryDecode(body, label)
+          candidates.push({ label, text: decoded, score: scoreText(decoded) })
+        } catch {}
+      }
       candidates.sort((a, b) => b.score - a.score)
-      const best = candidates[0]
-      text = best.text
-      encoding = best.label
+      best = candidates[0] || null
+      if (best) {
+        text = best.text
+        encoding = best.label
+      }
+    }
+    if (best) {
       warnings.push(
         best.label.startsWith('utf-16')
           ? `文件不是有效 UTF-8，按无 BOM 的 ${best.label.toUpperCase()} 识别；原始字节保持不变。可重导入并显式指定编码校正。`

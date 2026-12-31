@@ -13,12 +13,15 @@ import { chmod, cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:f
 import { join } from 'node:path'
 import { WorkshopError, errorText } from './errors.js'
 import { diffParagraphs } from './diff.js'
-import { KeyedMutex, nowIso, readJson, readTextIfExists, writeJsonAtomic } from './util.js'
+import { countWords, KeyedMutex, normalizeText, nowIso, readJson, readTextIfExists, writeJsonAtomic } from './util.js'
+import { buildReadingExport } from './reading-formats.js'
+import { createBackupService } from './backup.js'
 
 const HASH_RE = /^[0-9a-f]{7,40}$/i
 
 function sha(value) {
-  return createHash('sha256').update(String(value || '')).digest('hex')
+  const input = Buffer.isBuffer(value) || value instanceof Uint8Array ? value : String(value ?? '')
+  return createHash('sha256').update(input).digest('hex')
 }
 
 function stamp() {
@@ -86,6 +89,8 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
   const exportsRoot = join(dataRoot, 'exports')
   const snapshotDir = workId => join(snapshotsRoot, workId)
   const configFile = workId => join(store.workDir(workId), 'snapshots.json')
+  let backupService = null
+  const backups = () => (backupService ||= createBackupService({ dataRoot, store, knowledge }))
 
   async function readSnapshotConfig(workId) {
     const raw = await readJson(configFile(workId), null)
@@ -120,7 +125,8 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
 
   async function listVersions(workId, chapterId) {
     const opened = await store.getWork(workId)
-    const chapters = chapterId ? opened.chapters.filter(item => item.id === chapterId) : opened.chapters
+    const selected = chapterId ? opened.chapters.filter(item => item.id === chapterId) : opened.chapters
+    const chapters = store.chapterWordStats ? await store.chapterWordStats(opened.work, selected, { allVersions: true }) : selected
     if (chapterId && chapters.length === 0) throw new WorkshopError('chapter-not-found', `找不到章节：${chapterId}`)
     return {
       workId,
@@ -129,17 +135,40 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
         title: chapter.title,
         selectedVersionId: chapter.selectedVersionId || null,
         hasOriginal: Boolean(chapter.original),
+        originalWordCount: chapter.originalWordCount ?? null,
         versions: (chapter.versions || []).map(version => ({
           id: version.id,
           kind: version.kind || 'manual',
           source: version.source || '',
           complete: version.complete !== false,
           chars: version.chars,
+          wordCount: version.wordCount ?? null,
           createdAt: version.createdAt,
           note: version.note || '',
           ...(version.jobId ? { jobId: version.jobId } : {}),
           ...(version.route ? { route: version.route } : {}),
           ...(version.error ? { error: version.error } : {}),
+          ...(version.usage ? { usage: version.usage } : {}),
+          ...(version.finishReason ? { finishReason: version.finishReason } : {}),
+          ...(version.candidateSetId ? { candidateSetId: version.candidateSetId } : {}),
+          ...(Number.isInteger(version.candidateIndex) ? { candidateIndex: version.candidateIndex } : {}),
+          ...(Number.isInteger(version.candidateCount) ? { candidateCount: version.candidateCount } : {}),
+          ...(Object.prototype.hasOwnProperty.call(version, 'baseVersionId') ? { baseVersionId: version.baseVersionId ?? null } : {}),
+          ...(version.baseVersionKey ? { baseVersionKey: version.baseVersionKey } : {}),
+          ...(version.scope ? { scope: version.scope } : {}),
+          ...(version.adoptionStatus ? { adoptionStatus: version.adoptionStatus } : {}),
+          ...(version.candidateSetId ? {
+            candidate: {
+              setId: version.candidateSetId,
+              index: version.candidateIndex ?? null,
+              count: version.candidateCount ?? null,
+              baseVersionId: version.baseVersionId ?? null,
+              baseVersionKey: version.baseVersionKey || null,
+              scope: version.scope || null,
+              adoptionStatus: version.adoptionStatus || 'unselected',
+            },
+          } : {}),
+          ...(version.provenance ? { provenance: version.provenance } : {}),
           selected: chapter.selectedVersionId === version.id,
         })),
       })),
@@ -179,6 +208,7 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
       fromVersionId: left.versionId, toVersionId: right.versionId,
       fromLabel: left.versionId || '空白', toLabel: right.versionId || '空白',
       chars: { from: left.text.length, to: right.text.length },
+      wordCounts: { from: countWords(left.text), to: countWords(right.text) },
       charsDelta: right.text.length - left.text.length,
       stats: diff.stats,
       ops,
@@ -207,6 +237,271 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
     })
   }
 
+  // ---------- candidate composition ----------
+
+  const COMPOSITION_MAX_FRAGMENTS = 200
+
+  function paragraphEntries(text) {
+    const lines = normalizeText(text).split('\n')
+    const entries = []
+    let offset = 0
+    let ordinal = 0
+    for (const line of lines) {
+      const start = offset
+      const end = start + line.length
+      if (line.trim()) {
+        ordinal += 1
+        entries.push({ ordinal, start, end, text: line })
+      }
+      offset = end + 1
+    }
+    return entries
+  }
+
+  function present(value) {
+    return value !== undefined && value !== null
+  }
+
+  function fragmentSpec(fragment, index) {
+    if (!fragment || typeof fragment !== 'object' || Array.isArray(fragment)) {
+      throw new WorkshopError('invalid-input', `fragments[${index}] 必须是对象。`)
+    }
+    const sourceVersionId = typeof fragment.sourceVersionId === 'string' ? fragment.sourceVersionId.trim() : ''
+    if (!sourceVersionId) throw new WorkshopError('invalid-input', `fragments[${index}] 缺少 sourceVersionId。`)
+    const hasStart = present(fragment.start)
+    const hasEnd = present(fragment.end)
+    const hasParagraphStart = present(fragment.paragraphStart)
+    const hasParagraphEnd = present(fragment.paragraphEnd)
+    const charMode = hasStart || hasEnd
+    const paragraphMode = hasParagraphStart || hasParagraphEnd
+    if (charMode && paragraphMode) {
+      throw new WorkshopError('invalid-input', `fragments[${index}] 不能同时指定字号偏移与段落范围，请二选一。`)
+    }
+    if (charMode) {
+      if (!Number.isInteger(fragment.start) || !Number.isInteger(fragment.end)) {
+        throw new WorkshopError('invalid-input', `fragments[${index}] 的字号偏移 start/end 必须同时提供且为整数。`)
+      }
+      if (fragment.start < 0 || fragment.end <= fragment.start) {
+        throw new WorkshopError('composition-range-invalid', `fragments[${index}] 的字号范围不合法（需 0 ≤ start < end）。`)
+      }
+      return { sourceVersionId, mode: 'chars', start: fragment.start, end: fragment.end }
+    }
+    if (paragraphMode) {
+      if (!Number.isInteger(fragment.paragraphStart) || !Number.isInteger(fragment.paragraphEnd)) {
+        throw new WorkshopError('invalid-input', `fragments[${index}] 的 paragraphStart/paragraphEnd 必须同时提供且为整数。`)
+      }
+      if (fragment.paragraphStart < 1 || fragment.paragraphEnd < fragment.paragraphStart) {
+        throw new WorkshopError('composition-range-invalid', `fragments[${index}] 的段落范围不合法（需 1 ≤ paragraphStart ≤ paragraphEnd）。`)
+      }
+      return { sourceVersionId, mode: 'paragraphs', paragraphStart: fragment.paragraphStart, paragraphEnd: fragment.paragraphEnd }
+    }
+    return { sourceVersionId, mode: 'full' }
+  }
+
+  async function planComposition(workId, chapterId, input = {}) {
+    const opened = await store.getWork(workId)
+    const chapter = opened.chapters.find(item => item.id === chapterId)
+    if (!chapter) throw new WorkshopError('chapter-not-found', `找不到章节：${chapterId}`)
+    const rawFragments = input?.fragments
+    if (!Array.isArray(rawFragments) || rawFragments.length === 0) {
+      throw new WorkshopError('invalid-input', '组合至少需要一个片段（fragments）。')
+    }
+    if (rawFragments.length > COMPOSITION_MAX_FRAGMENTS) {
+      throw new WorkshopError('invalid-input', `一次最多组合 ${COMPOSITION_MAX_FRAGMENTS} 个片段。`)
+    }
+    const rawSeparator = input.separator === undefined || input.separator === null ? '\n\n' : input.separator
+    if (typeof rawSeparator !== 'string') throw new WorkshopError('invalid-input', 'separator 必须是字符串。')
+    if (rawSeparator.length > 2000) throw new WorkshopError('invalid-input', '分隔符不能超过 2000 个字符。')
+    const separator = normalizeText(rawSeparator)
+
+    let candidateSetId = ''
+    if (present(input.candidateSetId) && input.candidateSetId !== '') {
+      if (typeof input.candidateSetId !== 'string') throw new WorkshopError('invalid-input', 'candidateSetId 必须是字符串。')
+      candidateSetId = input.candidateSetId.trim()
+      if (candidateSetId) {
+        let setJob = null
+        try { setJob = await store.readJob(workId, candidateSetId) } catch { setJob = null }
+        if (!setJob || setJob.mode !== 'candidates' || setJob.workId !== workId) {
+          throw new WorkshopError('candidate-set-not-found', `找不到候选集：${candidateSetId}`)
+        }
+      }
+    }
+
+    const specs = rawFragments.map((fragment, index) => fragmentSpec(fragment, index))
+    const versionCache = new Map()
+    async function loadVersion(versionId, fragmentIndex) {
+      if (versionCache.has(versionId)) return versionCache.get(versionId)
+      let read
+      try {
+        read = await store.readChapterText(workId, chapterId, { versionId })
+      } catch (error) {
+        if (error instanceof WorkshopError) throw error
+        throw new WorkshopError('version-unreadable', `无法读取版本 ${versionId}：${errorText(error)}`)
+      }
+      if (read.source !== 'version' || !read.version) throw new WorkshopError('version-not-found', `章节没有版本：${versionId}`)
+      if (read.version.complete === false || read.version.kind === 'generated-partial') {
+        throw new WorkshopError('version-incomplete', `fragments[${fragmentIndex}] 的版本 ${versionId} 不完整（残稿不能用于组合）；请选择完整版本。`)
+      }
+      const value = { versionId, meta: read.version, text: normalizeText(read.text || ''), paragraphs: null }
+      versionCache.set(versionId, value)
+      return value
+    }
+
+    const fragments = []
+    const texts = []
+    const rangesByVersion = new Map()
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i]
+      const loaded = await loadVersion(spec.sourceVersionId, i)
+      let start
+      let end
+      let range
+      if (spec.mode === 'chars') {
+        if (spec.end > loaded.text.length) {
+          throw new WorkshopError('composition-range-invalid', `fragments[${i}] 的字号范围 ${spec.start}–${spec.end} 超出 ${spec.sourceVersionId} 的正文长度 ${loaded.text.length}。`)
+        }
+        start = spec.start
+        end = spec.end
+        range = { type: 'chars', start, end }
+      } else if (spec.mode === 'paragraphs') {
+        if (!loaded.paragraphs) loaded.paragraphs = paragraphEntries(loaded.text)
+        const total = loaded.paragraphs.length
+        if (spec.paragraphEnd > total) {
+          throw new WorkshopError('composition-range-invalid', `fragments[${i}] 的段落范围 ${spec.paragraphStart}–${spec.paragraphEnd} 超出 ${spec.sourceVersionId} 的非空段落总数 ${total}。`)
+        }
+        const first = loaded.paragraphs[spec.paragraphStart - 1]
+        const last = loaded.paragraphs[spec.paragraphEnd - 1]
+        if (!first || !last) {
+          throw new WorkshopError('composition-range-invalid', `fragments[${i}] 的段落范围无法定位。`)
+        }
+        start = first.start
+        end = last.end
+        range = { type: 'paragraphs', start, end, paragraphStart: spec.paragraphStart, paragraphEnd: spec.paragraphEnd }
+      } else {
+        if (!loaded.text.length) throw new WorkshopError('composition-fragment-empty', `版本 ${spec.sourceVersionId} 没有正文，不能作为片段。`)
+        start = 0
+        end = loaded.text.length
+        range = { type: 'full', start, end }
+      }
+      const text = loaded.text.slice(start, end)
+      if (!text.trim()) {
+        throw new WorkshopError('composition-fragment-empty', `fragments[${i}] 选到的内容为空（或只有空白），无法组合。`)
+      }
+      const list = rangesByVersion.get(spec.sourceVersionId) || []
+      list.push({ start, end, index: i + 1 })
+      rangesByVersion.set(spec.sourceVersionId, list)
+      fragments.push({
+        index: i + 1,
+        sourceVersionId: spec.sourceVersionId,
+        versionKind: loaded.meta.kind || 'manual',
+        versionSource: loaded.meta.source || '',
+        ...(loaded.meta.candidateSetId ? { candidateSetId: loaded.meta.candidateSetId } : {}),
+        ...(Number.isInteger(loaded.meta.candidateIndex) ? { candidateIndex: loaded.meta.candidateIndex } : {}),
+        adoptionStatus: loaded.meta.adoptionStatus || null,
+        mode: range.type,
+        start,
+        end,
+        ...(range.type === 'paragraphs' ? { paragraphStart: range.paragraphStart, paragraphEnd: range.paragraphEnd } : {}),
+        range: { ...range, chars: end - start },
+        chars: end - start,
+        wordCount: countWords(text),
+      })
+      texts.push(text)
+    }
+
+    for (const [versionId, list] of rangesByVersion) {
+      const sorted = list.slice().sort((a, b) => a.start - b.start || a.end - b.end)
+      for (let i = 1; i < sorted.length; i += 1) {
+        if (sorted[i].start < sorted[i - 1].end) {
+          throw new WorkshopError('composition-fragments-overlap', `版本 ${versionId} 的片段 ${sorted[i - 1].index} 与片段 ${sorted[i].index} 范围重叠；请调整选段。`)
+        }
+      }
+    }
+
+    const seams = []
+    for (let i = 0; i < texts.length - 1; i += 1) {
+      seams.push({
+        index: i + 1,
+        fromFragmentIndex: i + 1,
+        toFragmentIndex: i + 2,
+        fromVersionId: fragments[i].sourceVersionId,
+        toVersionId: fragments[i + 1].sourceVersionId,
+        fromRange: fragments[i].range,
+        toRange: fragments[i + 1].range,
+        separator,
+        boundary: {
+          fromTail: texts[i].slice(-24),
+          toHead: texts[i + 1].slice(0, 24),
+        },
+      })
+    }
+    const text = texts.join(separator)
+    const stats = {
+      fragmentCount: fragments.length,
+      chars: text.length,
+      wordCount: countWords(text),
+      fragmentChars: fragments.reduce((sum, item) => sum + item.chars, 0),
+      separatorChars: separator.length * Math.max(0, fragments.length - 1),
+    }
+    return {
+      workId,
+      chapterId,
+      candidateSetId: candidateSetId || null,
+      fragments,
+      order: fragments.map(item => item.sourceVersionId),
+      separator,
+      seams,
+      stats,
+      text,
+    }
+  }
+
+  /** Read-only: resolve fragments and show the composed text/seams without saving. */
+  async function previewComposition(workId, chapterId, input = {}) {
+    return await planComposition(workId, chapterId, input)
+  }
+
+  /**
+   * Save an author-ordered composition as a NEW immutable version. It is never
+   * selected automatically (`select: false`), never touches memory, and keeps
+   * every source/candidate version intact. Provenance records each fragment's
+   * source version, exact range, order, separator and adjacent seams.
+   */
+  async function composeCandidates(workId, chapterId, input = {}) {
+    return locks.run(`version:${workId}:${chapterId}`, async () => {
+      const plan = await planComposition(workId, chapterId, input)
+      const note = typeof input.note === 'string' && input.note.trim()
+        ? input.note.trim().slice(0, 500)
+        : `作者组合自 ${plan.fragments.length} 个片段（按指定顺序）`
+      const provenance = {
+        fragments: plan.fragments,
+        order: plan.order,
+        separator: plan.separator,
+        ...(plan.candidateSetId ? { candidateSetId: plan.candidateSetId } : {}),
+        seams: plan.seams,
+      }
+      const saved = await store.saveVersion(workId, chapterId, plan.text, {
+        kind: 'composed',
+        source: 'candidate-composition',
+        complete: true,
+        select: false,
+        note,
+        adoptionStatus: 'unselected',
+        provenance,
+      })
+      return {
+        ...plan,
+        version: saved.version,
+        versionId: saved.version.id,
+        selected: saved.selected === true,
+        selectedVersionId: saved.selectedVersionId || null,
+        selectionReason: saved.selectionReason || null,
+        chapter: saved.chapter,
+        work: saved.work,
+      }
+    })
+  }
+
   // ---------- backup ----------
 
   async function backup(workId, options = {}) {
@@ -225,7 +520,7 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
           copied.push(file)
         }
       }
-      for (const dirName of ['planning', 'memory', 'versions', 'checks', 'reviews']) {
+      for (const dirName of ['planning', 'memory', 'notes', 'versions', 'checks', 'reviews', 'cover', 'stats']) {
         const src = join(workDir, dirName)
         if (await pathExists(src)) {
           await cp(src, join(target, dirName), { recursive: true })
@@ -260,15 +555,14 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
     return { workId, backups }
   }
 
-  // ---------- TXT / MD export ----------
+  // ---------- reading exports (TXT / MD / DOCX / EPUB) ----------
 
   async function exportWork(workId, options = {}) {
-    const format = options.format === 'md' ? 'md' : 'txt'
+    const format = ['txt', 'md', 'docx', 'epub'].includes(options.format) ? options.format : 'txt'
     const scope = options.scope === 'original' ? 'original' : 'selected'
     const opened = await store.getWork(workId)
     const wanted = Array.isArray(options.chapterIds) && options.chapterIds.length > 0 ? new Set(options.chapterIds) : null
     const ordered = opened.chapters.slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-    const parts = []
     const chapters = []
     for (const chapter of ordered) {
       if (wanted && !wanted.has(chapter.id)) continue
@@ -282,28 +576,56 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
         continue
       }
       if (!text) continue
-      chapters.push({ chapterId: chapter.id, title: chapter.title, versionId, chars: text.length })
-      if (format === 'md') parts.push(`## ${chapter.title}\n\n${text}`)
-      else parts.push(`${chapter.title}\n\n${text}`)
+      chapters.push({ chapterId: chapter.id, title: chapter.title, versionId, chars: text.length, text })
     }
-    if (parts.length === 0) throw new WorkshopError('export-empty', scope === 'original' ? '没有可导出的原文。' : '还没有可导出的正文。')
-    const titleLine = format === 'md' ? `# ${opened.work.title}` : opened.work.title
-    const header = `${titleLine}${opened.work.author ? `\n作者：${opened.work.author}` : ''}\n\n`
-    const body = header + parts.join(format === 'md' ? '\n\n' : '\n\n') + '\n'
-    const fileName = `${backupStamp()}.${format}`
+    if (chapters.length === 0) throw new WorkshopError('export-empty', scope === 'original' ? '没有可导出的原文。' : '还没有可导出的正文。')
+    const rendered = buildReadingExport({
+      format,
+      title: opened.work.title,
+      author: opened.work.author || '',
+      language: 'zh-CN',
+      scope,
+      chapters,
+    })
+    const extension = rendered.extension || format
+    const fileName = `${backupStamp()}.${extension}`
     const dir = join(exportsRoot, workId)
     await mkdir(dir, { recursive: true })
     const file = join(dir, fileName)
-    await writeFile(file, body, 'utf8')
-    return {
+    await writeFile(file, rendered.buffer)
+    const result = {
       workId, format, scope, file, relative: `exports/${workId}/${fileName}`,
-      chars: body.length, chapters: chapters.length, text: body,
-      sha256: sha(body), at: nowIso(),
+      chars: format === 'txt' || format === 'md' ? String(rendered.text ?? '').length : chapters.reduce((sum, item) => sum + item.chars, 0),
+      chapters: chapters.length, mime: rendered.mime, extension,
+      warnings: Array.isArray(rendered.warnings) ? rendered.warnings : [],
+      styleNote: rendered.styleNote || '',
+      sha256: sha(rendered.buffer), at: nowIso(),
     }
+    if (format === 'txt' || format === 'md') result.text = String(rendered.text ?? '')
+    else { result.base64 = rendered.buffer.toString('base64'); result.bytes = rendered.buffer.length }
+    return result
   }
 
   function backupStamp() {
     return new Date().toISOString().replace(/[:.]/g, '-') + '_' + Math.random().toString(36).slice(2, 6)
+  }
+
+  // ---------- full backup / restore copy ----------
+
+  async function fullBackup(workId, options = {}) {
+    return backups().fullBackup(workId, options)
+  }
+
+  async function listFullBackups(workId) {
+    return backups().listFullBackups(workId)
+  }
+
+  async function previewRestore(backupId, options = {}) {
+    return backups().previewRestore(backupId, options)
+  }
+
+  async function restoreBackupCopy(backupId, options = {}) {
+    return backups().restoreCopy(backupId, options)
   }
 
   // ---------- optional work-level Git snapshots ----------
@@ -563,10 +885,16 @@ export function createVersioningService({ dataRoot, store, blueprint, memory, kn
 
   return {
     listVersions,
+    previewComposition,
+    composeCandidates,
     diffVersions,
     restoreVersion,
     backup,
     listBackups,
+    fullBackup,
+    listFullBackups,
+    previewRestore,
+    restoreBackupCopy,
     exportWork,
     gitAvailable,
     enableSnapshots,

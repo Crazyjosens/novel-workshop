@@ -26,7 +26,14 @@
   ],
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.js && node --check client.js"
+    "check": "node scripts/check-client.mjs && node --check index.js && node --check client.js",
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/check-client.mjs",
+    "locate": "node scripts/locate.mjs",
+    "context": "node scripts/context.mjs",
+    "verify": "node scripts/verify.mjs",
+    "verify:tools": "node scripts/check-results.mjs && node scripts/check-source-map.mjs && node scripts/check-client-build.mjs",
+    "build:core": "tsc -p tsconfig.core.json"
   },
   "dsh": {
     "bundle": {
@@ -38,9 +45,14 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-locale"
       ]
     }
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
   }
 }

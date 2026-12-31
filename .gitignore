@@ -29,6 +29,7 @@ secrets/
 
 # Tests and internal planning notes are kept locally only
 /test/
+/.nw-dev/
 /NEXT.md
 /docs/Novel-Workshop-V2-Requirements.md
 /docs/Novel-Workshop-V2-Execution-Instructions.md

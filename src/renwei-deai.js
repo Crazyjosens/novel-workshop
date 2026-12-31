@@ -22,7 +22,7 @@ function book() {
   return cachedBook
 }
 
-function paragraphStartOffsets(text) {
+export function paragraphStartOffsets(text) {
   const lines = text.split('\n')
   const lineStarts = []
   let cursor = 0
@@ -38,23 +38,22 @@ function paragraphStartOffsets(text) {
     const rest = line.slice(leading)
     const quotePrefix = rest.match(/^>\s?/u)
     if (quotePrefix) start += quotePrefix[0].length
-    starts.set(paragraph.line, start)
+    starts.set(paragraph.line, { start, end: start + paragraph.text.length })
   }
   return starts
 }
 
-function locateOffset(text, starts, hit) {
+export function locateOffset(text, starts, hit) {
   if (!hit || typeof hit.match !== 'string' || hit.match.length === 0) return -1
-  const paragraphStart = starts.get(hit.line)
-  if (Number.isInteger(paragraphStart) && Number.isInteger(hit.column)) {
-    const candidate = paragraphStart + hit.column - 1
-    if (text.startsWith(hit.match, candidate)) return candidate
+  const range = starts.get(hit.line)
+  if (!range) return -1
+  const { start, end } = range
+  if (Number.isInteger(hit.column)) {
+    const candidate = start + hit.column - 1
+    if (candidate >= start && candidate + hit.match.length <= end && text.startsWith(hit.match, candidate)) return candidate
   }
-  if (Number.isInteger(paragraphStart)) {
-    const inParagraph = text.indexOf(hit.match, paragraphStart)
-    if (inParagraph !== -1) return inParagraph
-  }
-  return text.indexOf(hit.match)
+  const index = text.slice(start, end).indexOf(hit.match)
+  return index < 0 ? -1 : start + index
 }
 
 function lineNumberAt(text, offset) {
@@ -68,12 +67,15 @@ function lineNumberAt(text, offset) {
 
 /** Paragraph (1-based) containing offset, counting non-empty lines as paragraphs. */
 export function paragraphIndexAt(text, offset) {
-  if (offset < 0) return null
-  const head = text.slice(0, offset)
-  const parts = head.split(/\n+/).filter(item => item.trim())
-  if (parts.length === 0) return 1
-  const current = text.slice(offset).split(/\n+/)[0] || ''
-  return current.trim() || !text.slice(offset).startsWith('\n') ? parts.length : parts.length + 1
+  if (!Number.isInteger(offset) || offset < 0 || offset >= text.length) return null
+  let ordinal = 0
+  for (const line of text.matchAll(/[^\n]+/g)) {
+    if (line.index > offset) break
+    if (!line[0].trim()) continue
+    ordinal += 1
+    if (offset < line.index + line[0].length) return ordinal
+  }
+  return null
 }
 
 /**
@@ -85,12 +87,20 @@ export function runRenweiDeai(text, options = {}) {
   if (typeof text !== 'string' || !text.trim()) {
     return { available: false, rulesVersion: null, findings: [], counts: { total: 0, byRule: {} }, notes: ['没有可检查的正文。'] }
   }
+  const notes = []
   let rules
   let report
   let rulesBook
   try {
     rulesBook = book()
-    const genre = resolveGenre(typeof options.genre === 'string' && options.genre.trim() ? options.genre.trim() : 'default')
+    let genre = 'default'
+    if (typeof options.genre === 'string' && options.genre.trim()) {
+      try {
+        genre = resolveGenre(options.genre.trim())
+      } catch {
+        notes.push('未知题材，已回退到默认题材（default）。')
+      }
+    }
     const allow = Array.isArray(options.allow) ? options.allow : (typeof options.allow === 'string' ? options.allow.split(/[,，\s]+/u).filter(Boolean) : [])
     rules = buildRules(rulesBook, { genre, allow })
     report = analyzeText(text, rules, rulesBook, { allow })
@@ -121,13 +131,14 @@ export function runRenweiDeai(text, options = {}) {
       })
     }
   }
+  notes.push(findings.length === 0
+    ? '未发现可定位的规则命中；零命中不代表文本没有其他文学问题。'
+    : '命中仅是局部改稿线索，不是 AI 率、作者身份或作品质量的结论；low/medium 项尤其只是风格偏好线索。')
   return {
     available: true,
     rulesVersion: typeof rulesBook.version === 'number' ? rulesBook.version : null,
     findings,
     counts: { total: findings.length, byRule, rhythmHints: Array.isArray(report.rhythm) ? report.rhythm.length : 0 },
-    notes: findings.length === 0
-      ? ['未发现可定位的规则命中；零命中不代表文本没有其他文学问题。']
-      : ['命中仅是局部改稿线索，不是 AI 率、作者身份或作品质量的结论；low/medium 项尤其只是风格偏好线索。'],
+    notes,
   }
 }

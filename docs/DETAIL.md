@@ -45,12 +45,16 @@
 
 `novel-workshop-data/knowledge/items.json`：跨作品通用 + 作品专属学徒知识条目；`knowledge/deleted.json`：作者删除过的自动条目键，防止再次汇总时复活。
 
+`novel-workshop-data/retained/items.json`：独立成果保留快照。作品移入回收站时先用 `retention.previewWork(workId)` 统计实际存在的成果类别与数量，再按作者勾选调用 `retention.retainWork(workId, { kinds, strict: true })` 独立保留所选成果；未选中的成果随作品暂存。保留五类成果：灵感、学徒知识、拆书与精读成果、人物与世界观、大纲与章纲；每条保留 `source/sources` 来源、`association/associationHistory` 当前关联历史、`status` 与作者评价（`rating`/`favorite`/`authorNote`）。通用知识（`scope=general`）不参与作品保留；作品专属学徒知识仍以 `knowledge/items.json` 为事实来源，保留 `scope=work` 与状态，不会自动跨书启用。彻底删除作品只删除 `works/<workId>/` 与该作品专属知识条目，保留 `retained/items.json`、通用知识、其他作品、旧版回收数据以及 `backups/`、`full-backups/`、`snapshots/`、`exports/` 等独立备份；永久删除前不再次询问保留类别。查看/搜索/编辑/重新关联/去重接口见 `src/retention.js` 的 `createRetentionService`（`list/search`、`get`、`save/update`、`reassociate`、`findDuplicates/dedupe`）及 `src/rpc.js` 对应端点。
+
 ## 数据布局
 
 `novel-workshop-data/works/<workId>/` 下保存：
 
-- `work.json`：作品元数据、故事要求、作品资料、原文来源信息与当前章节。
-- `chapters.json`：章节、目标、原文范围与不可变版本索引。
+- `work.json`：作品元数据、故事要求、作品资料、原文来源信息与当前章节，以及 UI-07 的书架分组 `group`、自选封面 `cover` 和可恢复作品回收标记 `trashedAt`（只标记，不删目录；恢复时清除）。新移入回收站的作品另存 `trashRetention`（作者勾选的成果类别、保留数量与 ID），旧版仅带 `trashedAt` 的回收数据继续兼容。
+- `chapters.json`：章节、目标、原文范围与不可变版本索引，另含 `volumes`（稳定卷 ID/顺序/标题/可选 `outlineId` 卷纲关联）与 `trash`（可恢复回收站中的章节/卷条目）。`order` 按全书目录顺序（卷序在前、未分卷在后）维护；UI-06 的插章、移动、卷移动、回收与恢复只改这些索引/顺序/归卷，不重命名 `versions/<chapterId>/` 文件，也不改原文范围与历史版本。正在生成或未验收批次涉及的章节会拒绝移动/回收。回收站可永久删除单条卷/章、批量删除所选或清空；永久删除只移除对应 `trash` 条目及不再被引用的版本目录，不影响其他旧回收条目、正文和备份。
+- `cover/`：作者选择的作品封面图片（PNG/JPG/WebP/GIF，≤2 MB）；`stats/writing.json`：UI-07 启用后的手动保存增量（净增、写入、删减、可比较保存次数与最近 90 天），不影响正式正文或导入原文。
+- `notes/notes.json`：与写作页右侧「灵感」共用的独立便笺；首页「灵感库」只读汇总，不写入正式设定或写作上下文。
 - `source/original.<txt|md>`：导入原始字节；`source/processed.txt`：用于章节偏移的规范化全文。
 - `versions/<chapterId>/vNNNN.md`：每次手动保存、模型候选或失败残稿的独立文件。
 - `jobs/<jobId>.json`：生成任务、流式文本、尝试、实际模型、用量与错误。

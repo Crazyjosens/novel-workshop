@@ -3,11 +3,14 @@ import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { WorkshopError, errorInfo, errorText } from './errors.js'
 import { aggregateUsage, normalizeUsage } from './generate.js'
+import { normalizeModelOverride } from './models.js'
 import { computeStyleFingerprint } from './style.js'
-import { clampInteger, ensureDir, normalizeText, nowIso, randomShortId, readJson, writeJsonAtomic } from './util.js'
+import { KeyedMutex, clampInteger, ensureDir, normalizeText, nowIso, randomShortId, readJson, writeJsonAtomic } from './util.js'
+import { DEFAULT_SEGMENT_CHARS, locateQuote, normalizeQuoteText, segmentChapterText } from './analysis-segments.js'
+
+export { DEFAULT_SEGMENT_CHARS, locateQuote, segmentChapterText } from './analysis-segments.js'
 
 export const ANALYSIS_VERSION = 2
-export const DEFAULT_SEGMENT_CHARS = 3200
 const CANCELLED = 'analysis-cancelled'
 const SEGMENT_MAX_TOKENS = 5200
 const SUMMARY_MAX_TOKENS = 7000
@@ -80,129 +83,6 @@ export function parseJsonLoose(raw) {
       throw new WorkshopError('invalid-json', `模型回复不是合法 JSON：${error instanceof Error ? error.message : String(error)}。`)
     }
   }
-}
-
-// ---------------------------------------------------------------------------
-// Segmentation
-// ---------------------------------------------------------------------------
-
-const SCENE_BREAK_RE = /^\s*(?:\*{3,}|-{3,}|—{3,}|_{3,}|[◇◆※☆★○●]{1,3}|#{1,6}\s*(?:场景|分镜|转场)\s*[0-9一二三四五六七八九十]*.*|\[(?:场景|转场|分镜)[^\]]*\])\s*$/
-
-function longParagraphBoundaries(source, paragraphStart, paragraphEnd, maxChars) {
-  const cuts = []
-  let start = paragraphStart
-  while (paragraphEnd - start > maxChars) {
-    let cut = -1
-    const hardLimit = start + maxChars
-    for (let index = hardLimit - 1; index >= start + Math.floor(maxChars * 0.4); index -= 1) {
-      if (/[。！？…!?；;]/.test(source[index])) {
-        cut = index + 1
-        while (cut < hardLimit && /[”’」』"'）)]/.test(source[cut])) cut += 1
-        break
-      }
-    }
-    if (cut <= start) cut = hardLimit
-    cuts.push(cut)
-    start = cut
-  }
-  return cuts
-}
-
-/**
- * Split one chapter into scene / continuation segments. Every segment keeps
- * [start, end) offsets into the chapter text so evidence can be traced back to
- * a chapter position and quoted verbatim.
- */
-export function segmentChapterText(rawText, options = {}) {
-  const source = normalizeText(rawText)
-  if (!source.trim()) return []
-  const maxChars = clampInteger(options.maxChars ?? options.segmentChars, 800, 12000, DEFAULT_SEGMENT_CHARS)
-  const lines = source.split('\n')
-  const paragraphs = []
-  let current = null
-  let emptyRun = 0
-  let pendingScene = false
-  let cursor = 0
-  for (const line of lines) {
-    const lineStart = cursor
-    const lineEnd = cursor + line.length
-    if (!line.trim()) {
-      if (current) { current.end = lineEnd; paragraphs.push(current); current = null }
-      emptyRun += 1
-      if (emptyRun >= 2) pendingScene = true
-    } else if (SCENE_BREAK_RE.test(line)) {
-      if (current) { current.end = lineStart; paragraphs.push(current); current = null }
-      pendingScene = true
-      emptyRun = 0
-    } else {
-      if (!current) current = { start: lineStart, end: lineEnd, sceneBreak: pendingScene }
-      else current.end = lineEnd
-      pendingScene = false
-      emptyRun = 0
-    }
-    cursor = lineEnd + 1
-  }
-  if (current) paragraphs.push(current)
-  if (paragraphs.length === 0) {
-    return [{ id: 's1', index: 0, start: 0, end: source.length, kind: 'scene', chars: source.length }]
-  }
-
-  const boundaries = [{ start: 0, kind: 'scene' }]
-  for (const paragraph of paragraphs) {
-    const last = boundaries[boundaries.length - 1]
-    if (paragraph.sceneBreak && paragraph.start > last.start) {
-      boundaries.push({ start: paragraph.start, kind: 'scene' })
-    } else if (paragraph.start > boundaries[boundaries.length - 1].start) {
-      const currentStart = boundaries[boundaries.length - 1].start
-      if (paragraph.end - currentStart > maxChars) boundaries.push({ start: paragraph.start, kind: 'continuation' })
-    }
-    if (paragraph.end - paragraph.start > maxChars) {
-      for (const cut of longParagraphBoundaries(source, paragraph.start, paragraph.end, maxChars)) {
-        if (cut > boundaries[boundaries.length - 1].start) boundaries.push({ start: cut, kind: 'continuation' })
-      }
-    }
-  }
-  // Ensure increasing, de-duplicated starts.
-  const clean = []
-  for (const boundary of boundaries.sort((a, b) => a.start - b.start)) {
-    if (boundary.start < 0 || boundary.start >= source.length) continue
-    if (clean.length === 0 || clean[clean.length - 1].start !== boundary.start) clean.push(boundary)
-  }
-  if (clean.length === 0) clean.push({ start: 0, kind: 'scene' })
-  return clean.map((boundary, index) => {
-    const end = index + 1 < clean.length ? clean[index + 1].start : source.length
-    return { id: `s${index + 1}`, index, start: boundary.start, end, kind: boundary.kind, chars: end - boundary.start }
-  })
-}
-
-// ---------------------------------------------------------------------------
-// Evidence and result normalisation
-// ---------------------------------------------------------------------------
-
-function normalizeQuoteText(value) {
-  return String(value ?? '').replace(/\u3000/g, ' ').replace(/\s+/g, ' ').trim()
-}
-
-/** Locate a quote verbatim, tolerating whitespace differences. */
-export function locateQuote(source, quote) {
-  if (typeof source !== 'string' || typeof quote !== 'string') return null
-  const q = normalizeQuoteText(quote)
-  if (!q) return null
-  const direct = source.indexOf(q)
-  if (direct >= 0) return { start: direct, end: direct + q.length, quote: source.slice(direct, direct + q.length) }
-  const compactChars = []
-  const indexMap = []
-  for (let index = 0; index < source.length; index += 1) {
-    if (!/\s/.test(source[index])) { compactChars.push(source[index]); indexMap.push(index) }
-  }
-  const compact = compactChars.join('')
-  const cq = q.replace(/\s+/g, '')
-  if (!cq) return null
-  const found = compact.indexOf(cq)
-  if (found < 0) return null
-  const start = indexMap[found]
-  const end = indexMap[found + cq.length - 1] + 1
-  return { start, end, quote: source.slice(start, end) }
 }
 
 function segmentEvidence(rawQuote, segment, segmentText, chapterId, chapterTitle) {
@@ -510,6 +390,350 @@ function buildDeepReadPrompt({ work, topic, chapter, segments, candidates, summa
 }
 
 // ---------------------------------------------------------------------------
+// Special learning: author-selected range + question (stored separately from
+// regular chapter analysis; never mixed into analysis listJobs/progress).
+// ---------------------------------------------------------------------------
+
+const SPECIAL_MAX_CHARS = 12000
+const SPECIAL_LEARNING_MAX_TOKENS = 5200
+const SPECIAL_VERDICT_ALIASES = new Map([
+  ['worth', 'worth'], ['值得学', 'worth'],
+  ['conditional', 'conditional'], ['有条件', 'conditional'], ['有条件可学', 'conditional'],
+  ['normal', 'normal'], ['普通', 'normal'],
+  ['defect', 'defect'], ['缺陷', 'defect'],
+  ['not_applicable', 'not_applicable'], ['不涉及', 'not_applicable'],
+  ['unsure', 'unsure'], ['看不准', 'unsure'],
+])
+
+function specialVerdict(value) {
+  const raw = String(value ?? '').trim()
+  return SPECIAL_VERDICT_ALIASES.get(raw.toLowerCase()) || SPECIAL_VERDICT_ALIASES.get(raw) || 'unsure'
+}
+
+function normalizeLearningQuestion(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 500)
+}
+
+function normalizeLearningDimension(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 40) || '其他'
+}
+
+function normalizeLearningLocator(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const anchor = Number(raw.anchor)
+  const head = Number(raw.head)
+  if (!Number.isFinite(anchor) && !Number.isFinite(head)) return null
+  const a = Number.isFinite(anchor) ? Math.max(0, Math.trunc(anchor)) : Math.max(0, Math.trunc(head))
+  const h = Number.isFinite(head) ? Math.max(0, Math.trunc(head)) : a
+  return { anchor: a, head: h }
+}
+
+const SPECIAL_SYSTEM = [
+  '你是中文小说「小说工作室」的专项学习分析器。作者只交来一个选段和一个学习问题；只依据这个选段作答，用于写作学习，不改写正文。',
+  '严格区分原文观察（选段里直接看到什么）、效果推测与适用条件。不要声称读过其它章节或全书，不要编造作者意图；任何关于作者意图的推测只能写在 intentionNote，并明确以“推测（非作者确认）：”开头。',
+  'verdict 只能是 worth（值得学）/ conditional（有条件）/ normal（普通）/ defect（缺陷）/ not_applicable（不涉及）/ unsure（看不准）。普通、缺陷、不涉及、看不准都不会进入正面推荐。',
+  'evidence 只能引用给定选段中的逐字连续子串；没有原文证据就给空数组，不要用外部知识补句子。',
+  '只输出一个合法 JSON 对象；不要 Markdown 代码围栏、不要解释。',
+].join('\n')
+
+function buildSpecialLearningPrompt({ work, chapter, target, targetText }) {
+  const schema = {
+    summary: '针对本次问题和维度的简短结论（只限选段）',
+    items: [{
+      verdict: 'worth | conditional | normal | defect | not_applicable | unsure',
+      practice: '可复用的具体做法（抽象表述，不编造选段没有的内容）',
+      observation: '选段中的原文观察',
+      effect: '效果或原因推测',
+      conditions: '适用条件',
+      exceptions: '例外、反例或不适用情况',
+      intentionNote: '推测（非作者确认）：作者意图推测；没有把握就留空',
+      narrative: {
+        goal: '人物在选段中的目标（未知则写“未知”）',
+        readerKnown: '读者此前知道什么（只按选段与问题可判断的部分，未知则写“未知”）',
+        saidOrOmitted: '人物说出或省去了什么',
+        consequences: '随后产生的后果（选段未覆盖则写“未知”）',
+      },
+      evidence: ['选段中的逐字原文引句'],
+    }],
+  }
+  const sourceLabel = target.draft
+    ? '未保存草稿选区（draft:true，不是正式版本，versionId:null）'
+    : target.source === 'original' ? '原文（original）' : `已保存版本（${target.versionId || ''}）`
+  const blocks = [
+    `【作品】《${work.title}》`,
+    `【章节】${chapter.title}（${chapter.id}）`,
+    `【来源】${sourceLabel}${target.versionLabel ? `｜${target.versionLabel}` : ''}`,
+    target.draft && target.locator ? `【草稿编辑器定位（仅供参考，未保存，不伪造版本）】${JSON.stringify(target.locator)}` : '',
+    `【学习问题】${target.question}`,
+    `【维度】${target.dimension}`,
+    `【覆盖边界】本次只分析下面 ${targetText.length} 字的选段范围；未选中的章节、选区、问题与维度都没有提供，不得外推为全书或已读。`,
+    '【选段原文】', '<<<选段开始>>>', targetText, '<<<选段结束>>>',
+    '【判定说明】只提取选段里能回查证实的做法、观察、效果、条件与反例；若问题与选段关系很弱，用 not_applicable 或 unsure，不要硬凑正面结论。items 最多 6 条。',
+    '【输出 JSON】', JSON.stringify(schema),
+  ].filter(Boolean)
+  return { system: SPECIAL_SYSTEM, prompt: blocks.join('\n\n') }
+}
+
+function normalizeSpecialLearningResult(raw, { target, targetText }) {
+  const source = raw && typeof raw === 'object' ? raw : {}
+  const baseStart = target.draft ? 0 : (Number.isFinite(Number(target.coverage?.start)) ? Number(target.coverage.start) : 0)
+  const rawItems = Array.isArray(source.items) ? source.items.slice(0, 8) : []
+  const items = []
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object') continue
+    const narrativeRaw = entry.narrative && typeof entry.narrative === 'object' ? entry.narrative : {}
+    let intentionNote = text(entry.intentionNote, 600)
+    if (intentionNote && !/推测/.test(intentionNote)) intentionNote = `推测（非作者确认）：${intentionNote}`
+    const evidenceRaw = Array.isArray(entry.evidence) ? entry.evidence : (typeof entry.evidence === 'string' ? [entry.evidence] : [])
+    const evidence = []
+    for (const rawEv of evidenceRaw.slice(0, 5)) {
+      const rawQuote = normalizeQuoteText(typeof rawEv === 'string' ? rawEv : (rawEv?.quote ?? rawEv?.text ?? '')).slice(0, 400)
+      if (!rawQuote) continue
+      const found = locateQuote(targetText, rawQuote)
+      evidence.push({
+        quote: found?.quote || rawQuote,
+        verified: Boolean(found),
+        chapterId: target.chapterId,
+        chapterTitle: target.chapterTitle,
+        chapterStart: found ? baseStart + found.start : null,
+        chapterEnd: found ? baseStart + found.end : null,
+        source: target.source,
+        draft: target.draft === true,
+        coordinateSpace: target.draft ? 'selection' : 'chapter',
+      })
+    }
+    const item = {
+      verdict: specialVerdict(entry.verdict),
+      practice: text(entry.practice, 600),
+      observation: text(entry.observation, 800),
+      effect: text(entry.effect, 600),
+      conditions: text(entry.conditions, 600),
+      exceptions: text(entry.exceptions, 600),
+      intentionNote,
+      narrative: {
+        goal: text(narrativeRaw.goal, 300),
+        readerKnown: text(narrativeRaw.readerKnown, 300),
+        saidOrOmitted: text(narrativeRaw.saidOrOmitted, 500),
+        consequences: text(narrativeRaw.consequences, 300),
+      },
+      evidence,
+    }
+    if (!item.practice && !item.observation && !item.effect && !item.intentionNote && item.evidence.length === 0 && item.verdict === 'unsure') continue
+    items.push(item)
+  }
+  return { summary: text(source.summary, 1200), items }
+}
+
+// ---------------------------------------------------------------------------
+// Suggest optional special-learning questions from author feedback evidence.
+// Pure function: no storage or model calls. AI self-reviews, pending AI
+// revisions and unselected trial alternatives never count as author evidence.
+// ---------------------------------------------------------------------------
+
+const LEARNING_DIMENSIONS = Object.freeze(['对白', '人物', '伏笔', '节奏', '结构', '描写', '情节', '叙事', '其他'])
+const LEARNING_DIMENSION_WORDS = [
+  ['对白', ['对白', '对话', '台词', '潜台词', '说话', '开口', '回答', '语气', '称呼', '聊天', '交谈', '说出来']],
+  ['人物', ['人物', '角色', '人设', '性格', '动机', '心理', '成长', '弧光', '女主', '男主', '配角', '形象', '工具人']],
+  ['伏笔', ['伏笔', '铺垫', '呼应', '回收', '埋线', '伏线', '照应', '暗示']],
+  ['节奏', ['节奏', '拖沓', '冗长', '注水', '太快', '太慢', '紧凑', '张弛', '太赶', '拖慢', '卡顿', '仓促']],
+  ['结构', ['结构', '开头', '结尾', '分段', '布局', '起承转合', '过渡', '场次', '章节安排']],
+  ['描写', ['描写', '环境', '外貌', '动作', '神态', '感官', '景物', '画面']],
+  ['情节', ['情节', '剧情', '冲突', '反转', '爽点', '钩子', '桥段', '事件', '支线', '主线']],
+  ['叙事', ['叙事', '视角', '叙述', '人称', '旁白', '信息释放', '留白', '倒叙', '插叙', '顺序']],
+]
+const LEARNING_QUESTION_TEMPLATES = Object.freeze({
+  对白: '对白要怎么写才不把潜台词说破、保留人物各自的声音？',
+  人物: '怎样让人物的动机、状态与行动更可信，避免扁平或工具人化？',
+  伏笔: '伏笔怎样埋设、推进与回收才自然，不突兀也不刻意？',
+  节奏: '怎样控制节奏与张弛，避免拖沓、仓促或平铺直叙？',
+  结构: '章节或场景怎样安排结构，开头、过渡与结尾才更有推进力？',
+  描写: '描写怎样服务人物与叙事，而不是堆砌或拖慢节奏？',
+  情节: '情节冲突与推进怎样避免平淡、巧合或缺少因果？',
+  叙事: '叙事视角与信息释放怎样安排才更有层次、不把话说尽？',
+  其他: '这类反馈集中反映了什么写作问题，哪些做法值得在有条件时尝试？',
+})
+const LEARNING_POSITIVE_RE = /自然|真实|喜欢|很好|到位|舒服|精彩|优秀|不错|满意|恰当|克制|细腻|利落|传神|生动|合理|顺畅|流畅|有张力|保留|好评|比原来好|有味道|有层次/
+const LEARNING_NEGATIVE_RE = /太满|太多|太长|太短|太快|太慢|太直|太假|太空|太散|太硬|太赶|过于|不够|缺少|重复|多余|拖沓|生硬|突兀|说破|刻意|平淡|扁平|混乱|单薄|薄弱|删掉|删除|删去|去掉|避免|不要|不该|应该|改成|希望|不自然|不真实|不合理|矛盾|空泛|啰嗦|出戏|违和|僵硬|无趣|仓促|接不上|不一致|没交代|没铺垫|话多|嘴替/
+
+function learningDimensionFromText(value) {
+  const lower = String(value || '').toLowerCase()
+  let best = '其他'
+  let bestScore = 0
+  for (const [dimension, words] of LEARNING_DIMENSION_WORDS) {
+    let score = 0
+    for (const word of words) if (lower.includes(word.toLowerCase())) score += 1
+    if (score > bestScore) { best = dimension; bestScore = score }
+  }
+  return best
+}
+
+function inferLearningDimension(entry) {
+  const labels = Array.isArray(entry.labels) ? entry.labels.map(item => String(item || '').trim()).filter(Boolean) : []
+  for (const label of labels) {
+    if (label === '其他') continue
+    if (LEARNING_DIMENSIONS.includes(label)) return label
+    const fromLabel = learningDimensionFromText(label)
+    if (fromLabel !== '其他') return fromLabel
+  }
+  const classification = String(entry.classification || '').trim()
+  if (LEARNING_DIMENSIONS.includes(classification)) return classification
+  return learningDimensionFromText(entry.comment)
+}
+
+function learningSnippet(entry) {
+  const clip = (value, max = 240) => {
+    const s = String(value || '').trim()
+    return s.length > max ? `${s.slice(0, max)}…` : s
+  }
+  const comment = clip(entry.comment, 300)
+  const pairs = Array.isArray(entry.evidence) ? entry.evidence.filter(item => item && typeof item === 'object') : []
+  const first = pairs.find(item => (typeof item.before === 'string' && item.before.trim()) || (typeof item.after === 'string' && item.after.trim()))
+  const beforeRaw = first?.before ?? first?.beforeText ?? entry.beforeText ?? ''
+  const afterRaw = first?.after ?? first?.afterText ?? entry.afterText ?? ''
+  const before = clip(beforeRaw, 900)
+  const after = clip(afterRaw, 900)
+  const excerpt = comment || (before || after ? `改前「${clip(before, 100)}」→ 改后「${clip(after, 100)}」` : '')
+  return { comment, before, after, excerpt: clip(excerpt, 300) }
+}
+
+function learningNormalizeCore(value) {
+  return String(value || '').toLowerCase().replace(/[\s，。；;、:：!！?？"'“”‘’（）()【】\[\]…—\-\.,]/g, '').slice(0, 160)
+}
+
+function learningBigrams(value) {
+  const out = new Set()
+  for (let index = 0; index < value.length - 1; index += 1) out.add(value.slice(index, index + 2))
+  return out
+}
+
+function learningSimilarity(left, right) {
+  if (!left || !right) return left === right ? 1 : 0
+  if (left.includes(right) || right.includes(left)) return 0.85
+  const a = learningBigrams(left)
+  const b = learningBigrams(right)
+  if (a.size === 0 || b.size === 0) return 0
+  let shared = 0
+  for (const gram of a) if (b.has(gram)) shared += 1
+  // Overlap coefficient: a short comment core contained in a longer one should
+  // still group with it, while unrelated comments sharing one common word
+  // (for example only "对白") stay below the grouping threshold.
+  return shared / Math.min(a.size, b.size)
+}
+
+export function suggestLearningQuestions(entries = []) {
+  const list = Array.isArray(entries) ? entries : []
+  const seen = new Set()
+  const admissible = []
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue
+    const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+    if (!id || seen.has(id)) continue
+    if (entry.actor === 'ai' || entry.source === 'ai-revision' || entry.decision === 'pending') continue
+    if (entry.status === 'revoked' || entry.status === 'dismissed') continue
+    if (entry.source === 'trial-feedback') {
+      const chosen = entry.selected === true || entry.confirmed === true || entry.chosen === true
+        || entry.adopted === true || entry.trialConfirmed === true || entry.final === true
+      if (!chosen) continue
+    }
+    seen.add(id)
+    const snippet = learningSnippet(entry)
+    if (!snippet.excerpt) continue
+    const ratingRaw = entry.rating === null || entry.rating === undefined || entry.rating === '' ? null : Number(entry.rating)
+    const rating = Number.isFinite(ratingRaw) ? ratingRaw : null
+    const comment = snippet.comment
+    const decision = ['accepted', 'rejected', 'neutral'].includes(entry.decision) ? entry.decision : 'neutral'
+    const classification = String(entry.classification || 'unclassified')
+    const positive = decision === 'accepted' && !LEARNING_NEGATIVE_RE.test(comment)
+      && (rating === null || rating >= 4)
+      && ((rating !== null && rating >= 4) || LEARNING_POSITIVE_RE.test(comment))
+    const problem = !positive && (decision === 'rejected' || classification === 'fact-correction'
+      || (rating !== null && rating <= 3) || LEARNING_NEGATIVE_RE.test(comment))
+    admissible.push({
+      id, workId: typeof entry.workId === 'string' ? entry.workId : '',
+      chapterId: typeof entry.chapterId === 'string' ? entry.chapterId : '',
+      comment, decision, classification, rating, positive, problem, snippet,
+      dimension: inferLearningDimension(entry),
+    })
+  }
+  const groups = []
+  for (const item of admissible.filter(entry => entry.problem)) {
+    const core = learningNormalizeCore(item.comment)
+    let group = groups.find(candidate => candidate.dimension === item.dimension && (
+      core ? candidate.cores.some(existing => learningSimilarity(existing, core) >= 0.42) : candidate.emptyCore
+    ))
+    if (!group) {
+      group = { dimension: item.dimension, items: [], cores: [], emptyCore: !core }
+      groups.push(group)
+    }
+    group.items.push(item)
+    if (core && !group.cores.includes(core)) group.cores.push(core)
+  }
+  const suggestions = []
+  for (const group of groups) {
+    const dimension = group.dimension
+    const items = group.items
+    const evidence = items.map(item => {
+      const row = {
+        feedbackId: item.id, workId: item.workId, chapterId: item.chapterId,
+        comment: item.comment, excerpt: item.snippet.excerpt, decision: item.decision,
+      }
+      if (item.snippet.before) row.before = item.snippet.before
+      if (item.snippet.after) row.after = item.snippet.after
+      return row
+    })
+    const suff = evidence.length >= 2
+    const commentCandidates = items.map(item => item.comment).filter(Boolean).sort((a, b) => b.length - a.length)
+    const representative = commentCandidates[0] || ''
+    const explicit = Boolean(representative && representative.length <= 240 && items.some(item => item.comment === representative && (
+      LEARNING_NEGATIVE_RE.test(item.comment) || item.decision === 'rejected'
+      || (item.rating !== null && item.rating <= 3) || item.classification === 'fact-correction'
+    )))
+    const question = explicit ? representative.replace(/\s+/g, ' ').trim() : LEARNING_QUESTION_TEMPLATES[dimension]
+    const evidenceIds = new Set(items.map(item => item.id))
+    const counterexamples = []
+    for (const item of admissible) {
+      if (item.dimension !== dimension || item.decision !== 'accepted' || evidenceIds.has(item.id)) continue
+      let ce = null
+      if (item.positive) {
+        const scoreNote = item.rating !== null && item.rating >= 4 ? `作者接受并评分 ${item.rating} 分` : '作者接受'
+        const commentNote = item.comment && LEARNING_POSITIVE_RE.test(item.comment) && !LEARNING_NEGATIVE_RE.test(item.comment) ? '，且有明确正向评论' : ''
+        ce = {
+          feedbackId: item.id, workId: item.workId, chapterId: item.chapterId,
+          excerpt: item.comment || item.snippet.excerpt,
+          reason: `${scoreNote}${commentNote}（同维度正面记录，作为反例/对照）`,
+        }
+      } else if (item.snippet.after) {
+        ce = {
+          feedbackId: item.id, workId: item.workId, chapterId: item.chapterId,
+          excerpt: item.snippet.after,
+          reason: '作者接受的改后片段（evidence.after），只作同维度不同处理的对照，不等同于明确赞同',
+        }
+      }
+      if (ce) counterexamples.push(ce)
+      if (counterexamples.length >= 6) break
+    }
+    let note = `依据 ${evidence.length} 条独立作者证据归组（已排除 AI 自评/待确认、AI 改稿和未选中的试写备选；只计作者亲改、退回理由与明确评价）。`
+    note += suff
+      ? '这些记录反复指向相近问题，可作为自拟学习问题的候选；是否普遍仍需更多证据。'
+      : '当前只有 1 条独立作者证据，不足以单独断定薄弱，仅供参考。'
+    note += counterexamples.length > 0
+      ? `同维度记录到 ${counterexamples.length} 条反例/不同处理，见 counterexamples。`
+      : '同维度没有记录到可作反例的 accepted 高评分/明确正向评论或 evidence.after（无记录，不代表不存在反例）。'
+    const coreKey = group.cores[0] || representative || items.map(item => item.id).join(',')
+    suggestions.push({
+      id: `slq_${sha1(`${dimension}|${coreKey}`).slice(0, 12)}`,
+      question, dimension, evidenceCount: evidence.length, sufficient: suff,
+      evidence, counterexamples, note,
+    })
+  }
+  const order = new Map(LEARNING_DIMENSIONS.map((dimension, index) => [dimension, index]))
+  suggestions.sort((a, b) => Number(b.sufficient) - Number(a.sufficient)
+    || b.evidenceCount - a.evidenceCount
+    || (order.get(a.dimension) - order.get(b.dimension)))
+  return suggestions
+}
+
+// ---------------------------------------------------------------------------
 // Analysis service
 // ---------------------------------------------------------------------------
 
@@ -523,6 +747,131 @@ export function createAnalysisService({ store, models, knowledge }) {
   const volumesDir = workId => join(dirOf(workId), 'volumes')
   const deepReadsDir = workId => join(dirOf(workId), 'deepreads')
   const jobsDir = workId => join(dirOf(workId), 'jobs')
+  const specialFile = workId => join(dirOf(workId), 'special.json')
+  const specialJobsDir = workId => join(dirOf(workId), 'special', 'jobs')
+  const specialLocks = new KeyedMutex()
+  const activeSpecial = new Map()
+
+  // ----- special learning: storage and view helpers -----
+
+  async function readSpecialDoc(workId) {
+    const doc = await readJson(specialFile(workId), null)
+    return doc && typeof doc === 'object' && Array.isArray(doc.targets)
+      ? { schemaVersion: 1, workId, targets: doc.targets, updatedAt: doc.updatedAt || null }
+      : { schemaVersion: 1, workId, targets: [], updatedAt: null }
+  }
+
+  async function writeSpecialDoc(workId, doc) {
+    doc.updatedAt = nowIso()
+    await writeJsonAtomic(specialFile(workId), doc)
+    return doc
+  }
+
+  async function persistSpecialJob(job) {
+    job.updatedAt = nowIso()
+    await writeJsonAtomic(join(specialJobsDir(job.workId), `${job.jobId}.json`), job)
+  }
+
+  async function listSpecialLearningJobs(workId, limit = 8) {
+    let names = []
+    try { names = await readdir(specialJobsDir(workId)) } catch { return [] }
+    const max = Math.max(1, Math.min(100, Number(limit) || 8))
+    const files = names.filter(name => /^sjob_.*\.json$/.test(name))
+    const stamps = files.map(name => {
+      const match = /^sjob_([0-9a-z]+)_[0-9a-z]+\.json$/.exec(name)
+      if (!match) return null
+      const stamp = Number.parseInt(match[1], 36)
+      return Number.isFinite(stamp) ? stamp : null
+    })
+    let candidates = files
+    if (files.length > max && stamps.every(stamp => stamp !== null)) {
+      candidates = files
+        .map((name, index) => ({ name, stamp: stamps[index] }))
+        .sort((a, b) => b.stamp - a.stamp)
+        .slice(0, max)
+        .map(item => item.name)
+    }
+    const jobs = []
+    for (const name of candidates) {
+      const job = await readJson(join(specialJobsDir(workId), name), null)
+      if (job?.jobId && job.kind === 'special-learning') jobs.push(job)
+    }
+    jobs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    return jobs.slice(0, max)
+  }
+
+  async function readSpecialJob(workId, jobId) {
+    const job = await readJson(join(specialJobsDir(workId), `${jobId}.json`), null)
+    if (!job || job.kind !== 'special-learning') throw new WorkshopError('job-not-found', `找不到专项学习任务：${jobId}`)
+    return job
+  }
+
+  function buildSpecialLearningView(workId, opened, doc, jobs) {
+    const targets = doc.targets
+    const counts = { total: targets.length, done: 0, pending: 0, running: 0, failed: 0, paused: 0 }
+    for (const target of targets) {
+      const status = ['pending', 'running', 'done', 'failed', 'paused'].includes(target.status) ? target.status : 'pending'
+      counts[status] += 1
+    }
+    const orderById = new Map()
+    for (let index = 0; index < (opened.chapters || []).length; index += 1) {
+      const ch = opened.chapters[index]
+      const order = Number(ch.order)
+      orderById.set(ch.id, { chapterId: ch.id, title: ch.title || ch.id, order: Number.isFinite(order) ? order : index + 1 })
+    }
+    const targetChapterIds = new Set(targets.map(target => target.chapterId))
+    const chapters = [...orderById.values()]
+      .sort((a, b) => a.order - b.order || a.chapterId.localeCompare(b.chapterId))
+    for (const target of targets) {
+      if (!orderById.has(target.chapterId)) {
+        chapters.push({
+          chapterId: target.chapterId,
+          title: target.chapterTitle || target.chapterId,
+          order: Number.MAX_SAFE_INTEGER,
+        })
+      }
+    }
+    const doneTargets = targets.filter(target => target.status === 'done')
+    const failedTargets = targets.filter(target => target.status === 'failed')
+    const pendingTargets = targets.filter(target => ['pending', 'running', 'paused'].includes(target.status))
+    const totalChars = targets.reduce((sum, target) => sum + (Number(target.coverage?.chars) || 0), 0)
+    const coveredChars = doneTargets.reduce((sum, target) => sum + (Number(target.coverage?.chars) || 0), 0)
+    const coveredRanges = doneTargets.map(target => ({
+      targetId: target.id, chapterId: target.chapterId, chapterTitle: target.chapterTitle || '',
+      question: target.question, dimension: target.dimension,
+      versionId: target.versionId ?? null, source: target.source, draft: target.draft === true,
+      start: target.coverage?.start ?? null, end: target.coverage?.end ?? null,
+      chars: Number(target.coverage?.chars) || 0, complete: target.coverage?.complete === true,
+      ...(target.draft && target.locator ? { locator: target.locator } : {}),
+    }))
+    const completedQuestionKeys = [...new Set(doneTargets.map(target => `${target.dimension}：${target.question}`))]
+    const draftCount = targets.filter(target => target.draft === true).length
+    const coveredChapterCount = [...targetChapterIds].filter(id => doneTargets.some(target => target.chapterId === id)).length
+    let honestNote = targets.length === 0
+      ? '尚无专项学习目标；没有学习任何章节或选区，不能视为已读。'
+      : `专项学习只覆盖所选 ${targets.length} 个目标（涉及 ${targetChapterIds.size} 个章节的指定选区、问题与维度），已完成 ${counts.done}/${counts.total} 个目标。未选中的章节、选区、问题与维度均未学习，不算已读，也不能外推为全书结论。`
+    if (targets.length > 0 && counts.done < counts.total) {
+      honestNote += ` 未完成 ${counts.total - counts.done} 个（待学/进行/暂停 ${pendingTargets.length}，失败 ${failedTargets.length}），可续学未完成目标。`
+    }
+    if (targets.length > 0 && counts.done > 0) {
+      honestNote += ` 已覆盖 ${coveredChapterCount}/${targetChapterIds.size} 个所选章节中的已学范围。`
+    }
+    if (draftCount > 0) {
+      honestNote += ` 其中 ${draftCount} 个目标来自未保存草稿选区，只按提交的选段文本学习，不代表已保存版本。`
+    }
+    const entry = activeSpecial.get(workId)
+    const activeJob = entry ? clone(entry.job) : null
+    const lastJob = activeJob || jobs[0] || null
+    return {
+      workId, targets: clone(targets), chapters, counts,
+      coverage: {
+        totalTargets: counts.total, doneTargets: counts.done,
+        pendingTargets: pendingTargets.length, failedTargets: failedTargets.length,
+        totalChars, coveredChars, coveredRanges, completedQuestionKeys, honestNote,
+      },
+      honestNote, activeJob, lastJob,
+    }
+  }
 
   async function persistJob(job) {
     job.updatedAt = nowIso()
@@ -541,33 +890,57 @@ export function createAnalysisService({ store, models, knowledge }) {
     return job
   }
 
+  function jobFileStamp(name) {
+    const match = /^ajob_([0-9a-z]+)_[0-9a-z]+\.json$/.exec(name)
+    if (!match) return null
+    const stamp = Number.parseInt(match[1], 36)
+    return Number.isFinite(stamp) ? stamp : null
+  }
+
   async function listJobs(workId, limit = 5) {
     let names = []
     try { names = await readdir(jobsDir(workId)) } catch { return [] }
+    const max = Math.max(1, Math.min(100, Number(limit) || 5))
+    const files = names.filter(name => name.endsWith('.json'))
+    const stamps = files.map(jobFileStamp)
+    let candidates = files
+    if (files.length > max && stamps.every(stamp => stamp !== null)) {
+      // Job ids start with the creation time in base36. With many old jobs,
+      // read only the newest files instead of parsing every job on each
+      // progress poll.
+      candidates = files
+        .map((name, index) => ({ name, stamp: stamps[index] }))
+        .sort((a, b) => b.stamp - a.stamp)
+        .slice(0, max)
+        .map(item => item.name)
+    }
     const jobs = []
-    for (const name of names) {
-      if (!name.endsWith('.json')) continue
+    for (const name of candidates) {
       const job = await readJson(join(jobsDir(workId), name), null)
       if (job?.jobId) jobs.push(job)
     }
     jobs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
-    return jobs.slice(0, Math.max(1, Math.min(20, Number(limit) || 5)))
+    return jobs.slice(0, max)
   }
 
   async function readChapterRecord(workId, chapterId) {
     return readJson(recordFile(workId, chapterId), null)
   }
 
-  async function ensureIndex(workId) {
+  async function ensureIndex(workId, options = {}) {
     const index = await readJson(indexPath(workId), null)
     const out = index && index.chapters && typeof index.chapters === 'object'
       ? { schemaVersion: 1, chapters: { ...index.chapters }, updatedAt: index.updatedAt || null }
       : { schemaVersion: 1, chapters: {}, updatedAt: null }
+    // When the caller already knows which chapters matter (usually from
+    // store.getWork) and every one of them is indexed, the directory scan can
+    // only discover stale files for deleted chapters; skip it.
+    const knownIds = Array.isArray(options.chapterIds) ? options.chapterIds : null
+    if (knownIds && !knownIds.some(id => !out.chapters[id])) return out
     let names = []
     try { names = await readdir(join(dirOf(workId), 'chapters')) } catch {}
     let changed = false
-    for (const name of names) {
-      if (!name.endsWith('.json')) continue
+    for (const name of names.filter(item => item.endsWith('.json'))) {
       const chapterId = name.replace(/\.json$/, '')
       if (out.chapters[chapterId]) continue
       const record = await readJson(join(dirOf(workId), 'chapters', name), null)
@@ -597,7 +970,7 @@ export function createAnalysisService({ store, models, knowledge }) {
   async function saveRecord(workId, record) {
     record.updatedAt = nowIso()
     await writeJsonAtomic(recordFile(workId, record.chapterId), record)
-    const index = await ensureIndex(workId)
+    const index = await ensureIndex(workId, { chapterIds: [record.chapterId] })
     index.chapters[record.chapterId] = indexEntryFromRecord(record)
     index.updatedAt = nowIso()
     await writeJsonAtomic(indexPath(workId), index)
@@ -605,7 +978,7 @@ export function createAnalysisService({ store, models, knowledge }) {
   }
 
   async function markChapterFailure(workId, chapter, error) {
-    const index = await ensureIndex(workId)
+    const index = await ensureIndex(workId, { chapterIds: [chapter.id] })
     const previous = index.chapters[chapter.id] || {}
     index.chapters[chapter.id] = {
       ...previous,
@@ -618,9 +991,9 @@ export function createAnalysisService({ store, models, knowledge }) {
     await writeJsonAtomic(indexPath(workId), index)
   }
 
-  async function modelCall({ kind = 'analysis', system, prompt, signal, maxTokens }) {
+  async function modelCall({ kind = 'analysis', system, prompt, signal, maxTokens, modelOverride }) {
     checkCancelled(signal)
-    const route = await models.resolveRoute('analysis')
+    const route = await models.resolveRoute('analysis', { modelOverride })
     const llm = models.getLlm()
     if (!llm || typeof llm.stream !== 'function') {
       throw new WorkshopError('model-call-failed', '当前 DSH 没有可用的 ctx.llm.stream。', { llmCode: 'LLM_UNAVAILABLE' })
@@ -638,6 +1011,24 @@ export function createAnalysisService({ store, models, knowledge }) {
     let rawUsage = null
     let finish = null
     let stats = { textDeltas: 0, reasoningDeltas: 0 }
+    const callBase = {
+      stage: 'analysis', role: 'primary', provider: route.provider, model: route.model,
+      source: route.source, requested: { provider: route.provider, model: route.model, source: route.source },
+      hostConfirmed: false, hostActualModel: null,
+    }
+    const withCall = (error, status = 'failed') => {
+      if (!(error instanceof WorkshopError)) return error
+      const usage = normalizeUsage(rawUsage)
+      error.details = {
+        ...(error.details || {}),
+        call: {
+          ...callBase, status,
+          usage, usageKnown: Boolean(usage && Number.isFinite(usage.inputTokens) && Number.isFinite(usage.outputTokens)),
+          finishKind: finish?.kind || null, error: errorInfo(error), at: nowIso(),
+        },
+      }
+      return error
+    }
     try {
       const stream = llm.stream(options)
       for await (const chunk of stream) {
@@ -658,64 +1049,88 @@ export function createAnalysisService({ store, models, knowledge }) {
         }
       }
     } catch (error) {
-      if (isCancelledError(error) || signal?.aborted) throw cancelledError()
+      if (isCancelledError(error) || signal?.aborted) throw withCall(cancelledError(), 'cancelled')
       const code = String(error?.code || error?.name || 'LLM_ERROR')
       const status = Number.isFinite(error?.status) ? error.status : null
-      throw new WorkshopError('model-call-failed', error instanceof Error ? error.message : String(error), {
+      throw withCall(new WorkshopError('model-call-failed', error instanceof Error ? error.message : String(error), {
         llmCode: code, ...(status !== null ? { status } : {}),
-      })
+      }))
     }
     checkCancelled(signal)
-    if (!finish) throw new WorkshopError('incomplete-stream', '模型流没有返回结束信号，无法确认本次分析完整。')
+    if (!finish) throw withCall(new WorkshopError('incomplete-stream', '模型流没有返回结束信号，无法确认本次分析完整。'))
     if (finish.kind === 'error') {
       const failure = finish.failure || finish
       const code = String(failure.code || 'LLM_ERROR')
-      throw new WorkshopError('model-call-failed', failure.message || '模型调用失败。', {
+      throw withCall(new WorkshopError('model-call-failed', failure.message || '模型调用失败。', {
         llmCode: code, ...(Number.isFinite(failure.status) ? { status: failure.status } : {}),
-      })
+      }))
     }
-    if (finish.kind === 'aborted') throw cancelledError()
+    if (finish.kind === 'aborted') throw withCall(cancelledError(), 'cancelled')
     if (finish.kind === 'max-tokens') {
-      throw new WorkshopError('output-incomplete', '模型输出达到上限，本次 JSON 可能未写完。', { finishKind: finish.kind })
+      throw withCall(new WorkshopError('output-incomplete', '模型输出达到上限，本次 JSON 可能未写完。', { finishKind: finish.kind }))
     }
-    if (finish.kind !== 'stop') throw new WorkshopError('output-incomplete', `模型未正常结束（${finish.kind ?? 'unknown'}）。`)
-    if (!accumulated.trim()) throw new WorkshopError('empty-output', '模型没有返回文本。')
+    if (finish.kind !== 'stop') throw withCall(new WorkshopError('output-incomplete', `模型未正常结束（${finish.kind ?? 'unknown'}）。`))
+    if (!accumulated.trim()) throw withCall(new WorkshopError('empty-output', '模型没有返回文本。'))
     let json
     try {
       json = parseJsonLoose(accumulated)
     } catch (error) {
-      if (error instanceof WorkshopError) throw error
-      throw new WorkshopError('invalid-json', errorText(error))
+      const wrapped = error instanceof WorkshopError ? error : new WorkshopError('invalid-json', errorText(error))
+      throw withCall(wrapped)
+    }
+    const usage = normalizeUsage(rawUsage)
+    const call = {
+      ...callBase, status: 'done', finishKind: finish.kind, usage,
+      usageKnown: Boolean(usage && Number.isFinite(usage.inputTokens) && Number.isFinite(usage.outputTokens)),
     }
     return {
       json, text: accumulated, finishKind: finish.kind,
-      route: { provider: route.provider, model: route.model },
-      usage: normalizeUsage(rawUsage),
+      route: { provider: route.provider, model: route.model, source: route.source },
+      usage, call,
     }
   }
 
-  async function modelCallWithRetry({ attempts, meta, system, prompt, signal, maxTokens, parse }) {
+  async function modelCallWithRetry({ attempts, meta, jobId = '', system, prompt, signal, maxTokens, modelOverride, parse }) {
     let lastError = null
     let tokens = maxTokens
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       const record = {
-        index: attempts.length + 1, ...meta, role: 'analysis', status: 'running',
-        startedAt: nowIso(), finishedAt: null, attempt, chars: 0, usage: null, error: null,
+        index: attempts.length + 1, ...meta, stage: 'analysis',
+        role: attempt > 1 ? 'retry' : 'primary', status: 'running',
+        requestId: `${jobId || 'analysis'}:${attempts.length + 1}`,
+        startedAt: nowIso(), finishedAt: null, attempt, chars: 0, usage: null, usageKnown: false,
+        hostConfirmed: false, hostActualModel: null, fallback: false, error: null,
       }
       attempts.push(record)
       try {
-        const result = await modelCall({ system, prompt, signal, maxTokens: tokens })
-        record.status = 'done'
+        const result = await modelCall({ system, prompt, signal, maxTokens: tokens, modelOverride })
         record.provider = result.route.provider
         record.model = result.route.model
-        record.finishedAt = nowIso()
+        record.source = result.call?.source || result.route.source || ''
+        record.requested = result.call?.requested || { provider: result.route.provider, model: result.route.model, source: record.source }
+        record.usage = result.usage || null
+        record.usageKnown = result.call?.usageKnown === true
+        record.finishKind = result.finishKind || 'stop'
         record.chars = result.text.length
-        record.usage = result.usage
-        return parse(result)
+        record.status = 'done'
+        record.finishedAt = nowIso()
+        const parsed = parse(result)
+        return parsed
       } catch (error) {
         record.status = isCancelledError(error) || signal?.aborted ? 'cancelled' : 'failed'
         record.finishedAt = nowIso()
         record.error = errorInfo(error)
+        const call = error?.details?.call
+        if (call) {
+          record.provider = call.provider || record.provider || ''
+          record.model = call.model || record.model || ''
+          record.source = call.source || record.source || ''
+          record.requested = call.requested || (call.provider ? { provider: call.provider, model: call.model, source: call.source || '' } : record.requested)
+          record.usage = call.usage || record.usage || null
+          record.usageKnown = call.usageKnown === true
+          record.finishKind = call.finishKind || null
+        }
+        delete record.parsed
         lastError = error
         if (isCancelledError(error) || signal?.aborted) throw cancelledError()
         if (!(error instanceof WorkshopError) || !FEEDBACK_RETRY_CODES.has(error.code) || attempt >= 2) throw error
@@ -727,19 +1142,39 @@ export function createAnalysisService({ store, models, knowledge }) {
 
   function addJobCall(job, attempt) {
     job.calls = (job.calls || 0) + 1
-    if (attempt.provider) job.actual = { provider: attempt.provider, model: attempt.model }
+    if (attempt.provider) {
+      job.actual = {
+        provider: attempt.provider, model: attempt.model, source: attempt.source || '',
+        hostConfirmed: false, hostActualModel: null,
+      }
+    }
     job.usage = aggregateUsage(job.attempts.map(item => item.usage).filter(Boolean)) || job.usage || null
     if (job.attempts.length > 60) job.attempts = job.attempts.slice(-60)
   }
 
-  async function recordUsage(job, attempt) {
-    await store.appendUsageRecord({
-      at: nowIso(), workId: job.workId, chapterId: attempt.chapterId || null,
-      jobId: job.jobId, stage: 'analysis', attempt: attempt.index,
-      provider: attempt.provider || '', model: attempt.model || '',
-      status: attempt.status === 'done' ? 'done' : attempt.status === 'cancelled' ? 'cancelled' : 'failed',
-      finishKind: 'stop', usage: attempt.usage || null,
-    }).catch(() => {})
+  async function recordUsage(job, specialTarget = null) {
+    // A chapter call may retry once (for JSON/output defects). Flush every
+    // pending real attempt, not only the final successful one, so failed
+    // attempts remain visible and counted without double-counting retries.
+    const pending = (job.attempts || []).filter(item => !item.usageRecorded)
+    for (const item of pending) {
+      await store.appendUsageRecord({
+        at: nowIso(), workId: job.workId, chapterId: item.chapterId || specialTarget?.chapterId || null,
+        jobId: job.jobId, stage: specialTarget ? 'special-learning' : 'analysis',
+        attempt: specialTarget ? (item.index ?? 1) : item.index,
+        requestId: specialTarget
+          ? `${job.jobId}:${item.requestId || (item.index ?? 1)}`
+          : item.requestId || `${job.jobId}:${item.index}`,
+        role: item.attempt > 1 ? 'retry' : 'primary',
+        provider: item.provider || '', model: item.model || '',
+        source: item.source || '', requested: item.requested || undefined,
+        hostConfirmed: false, hostActualModel: null, usageKnown: item.usageKnown === true,
+        fallback: false, error: item.error || null,
+        status: item.status === 'done' ? 'done' : item.status === 'cancelled' ? 'cancelled' : 'failed',
+        finishKind: item.finishKind || 'stop', usage: item.usage || null,
+      }).catch(() => {})
+      item.usageRecorded = true
+    }
   }
 
   async function analyzeChapter(entry, chapterId, { force = false } = {}) {
@@ -816,7 +1251,8 @@ export function createAnalysisService({ store, models, knowledge }) {
       })
       try {
         const result = await modelCallWithRetry({
-          attempts: job.attempts, meta: { chapterId, segmentId: segment.id }, system, prompt, signal, maxTokens: SEGMENT_MAX_TOKENS,
+          attempts: job.attempts, meta: { chapterId, segmentId: segment.id }, jobId: job.jobId,
+          modelOverride: job.modelOverride, system, prompt, signal, maxTokens: SEGMENT_MAX_TOKENS,
           parse: call => normalizeSegmentResult(call.json, { segmentText, segment: meta, chapterId, chapterTitle: chapter.title }),
         })
         segment.status = 'done'
@@ -831,7 +1267,7 @@ export function createAnalysisService({ store, models, knowledge }) {
         const allDone = record.segments.every(item => item.status === 'done')
         record.status = allDone ? 'done' : 'pending'
         addJobCall(job, job.attempts[job.attempts.length - 1])
-        await recordUsage(job, job.attempts[job.attempts.length - 1])
+        await recordUsage(job)
         await saveRecord(job.workId, record)
         job.completedSegments = (job.completedSegments || 0) + 1
         await persistJob(job)
@@ -839,7 +1275,7 @@ export function createAnalysisService({ store, models, knowledge }) {
         const attempt = job.attempts[job.attempts.length - 1]
         if (attempt) {
           addJobCall(job, attempt)
-          await recordUsage(job, attempt)
+          await recordUsage(job)
         }
         if (isCancelledError(error) || signal?.aborted) {
           segment.status = 'pending'
@@ -928,7 +1364,7 @@ export function createAnalysisService({ store, models, knowledge }) {
 
   async function collectDoneChapters(workId) {
     const { work, chapters } = await store.getWork(workId)
-    const index = await ensureIndex(workId)
+    const index = await ensureIndex(workId, { chapterIds: chapters.map(ch => ch.id) })
     const done = []
     for (const chapter of chapters) {
       if (index.chapters[chapter.id]?.status !== 'done') continue
@@ -1255,12 +1691,13 @@ export function createAnalysisService({ store, models, knowledge }) {
         work, volume, chapters: volume.records, includeCoverageNote: volume.records.length < chapters.length,
       })
       const parsed = await modelCallWithRetry({
-        attempts: job.attempts, meta: { chapterId: null, segmentId: `volume:${volume.order}` }, system, prompt,
+        attempts: job.attempts, meta: { chapterId: null, segmentId: `volume:${volume.order}` }, jobId: job.jobId,
+        modelOverride: job.modelOverride, system, prompt,
         signal, maxTokens: SUMMARY_MAX_TOKENS,
         parse: call => call.json,
       })
       addJobCall(job, job.attempts[job.attempts.length - 1])
-      await recordUsage(job, job.attempts[job.attempts.length - 1])
+      await recordUsage(job)
       const normalized = normalizeVolumeSummary(parsed, { volume, chapters: volume.records })
       volumeSummaries.push(normalized)
       await ensureDir(volumesDir(workId))
@@ -1285,11 +1722,12 @@ export function createAnalysisService({ store, models, knowledge }) {
     let parsed = null
     try {
       parsed = await modelCallWithRetry({
-        attempts: job.attempts, meta: { chapterId: null, segmentId: 'book' }, system, prompt,
+        attempts: job.attempts, meta: { chapterId: null, segmentId: 'book' }, jobId: job.jobId,
+        modelOverride: job.modelOverride, system, prompt,
         signal, maxTokens: 12000, parse: call => call.json,
       })
       addJobCall(job, job.attempts[job.attempts.length - 1])
-      await recordUsage(job, job.attempts[job.attempts.length - 1])
+      await recordUsage(job)
     } catch (error) {
       if (isCancelledError(error) || signal.aborted) throw cancelledError()
       bookError = error
@@ -1363,17 +1801,18 @@ export function createAnalysisService({ store, models, knowledge }) {
     return entry.controller.signal
   }
 
-  async function resolveTargets(workId, input) {
-    const { chapters } = await store.getWork(workId)
-    const index = await ensureIndex(workId)
+  async function resolveTargets(workId, input, chapters) {
+    const index = await ensureIndex(workId, { chapterIds: chapters.map(ch => ch.id) })
     const scope = input.scope || (input.chapterIds?.length ? 'selected' : 'missing')
     if (scope === 'summary') return { scope, targets: [] }
     if (scope === 'all') return { scope, targets: chapters.map(ch => ({ chapterId: ch.id, force: true })) }
-    if (scope === 'selected') {
+    if (scope === 'selected' || (scope === 'missing' && input.chapterIds !== undefined)) {
       const ids = Array.isArray(input.chapterIds) ? [...new Set(input.chapterIds.filter(id => typeof id === 'string'))] : []
-      if (ids.length === 0) throw new WorkshopError('invalid-input', 'scope=selected 时必须提供 chapterIds。')
+      if (ids.length === 0) throw new WorkshopError('invalid-input', '指定拆书范围时 chapterIds 不能为空。')
       for (const id of ids) if (!chapters.some(ch => ch.id === id)) throw new WorkshopError('chapter-not-found', `找不到章节：${id}`)
-      return { scope, targets: ids.map(id => ({ chapterId: id, force: true })) }
+      const targets = ids.filter(id => scope === 'selected' || index.chapters[id]?.status !== 'done')
+      if (!targets.length) throw new WorkshopError('nothing-to-analyze', '指定章节均已完成，无需续做。')
+      return { scope, targets: targets.map(chapterId => ({ chapterId, force: scope === 'selected' })) }
     }
     if (scope !== 'missing') throw new WorkshopError('invalid-input', 'scope 只能是 missing / all / selected / summary。')
     return { scope, targets: chapters.filter(ch => index.chapters[ch.id]?.status !== 'done').map(ch => ({ chapterId: ch.id, force: false })) }
@@ -1381,23 +1820,25 @@ export function createAnalysisService({ store, models, knowledge }) {
 
   async function start(input = {}) {
     const workId = String(input.workId || '')
-    await store.getWork(workId)
+    const { chapters } = await store.getWork(workId)
     if (active.has(workId)) {
       const busyId = active.get(workId).job.jobId
       throw new WorkshopError('work-busy', `这部作品正在分析中（${busyId}）。请等待完成、停止，或稍后重试。`, { jobId: busyId })
     }
-    const { scope, targets } = await resolveTargets(workId, input)
+    const { scope, targets } = await resolveTargets(workId, input, chapters)
     const includeSummary = input.includeSummary !== false
     if (targets.length === 0 && scope !== 'summary') {
-      if (includeSummary && (await ensureIndex(workId)) && Object.values((await ensureIndex(workId)).chapters).some(entry => entry.status === 'done')) {
-        // Missing scope with nothing missing: just re-summarize.
-      } else {
+      const index = includeSummary ? await ensureIndex(workId, { chapterIds: chapters.map(ch => ch.id) }) : null
+      const hasDone = Boolean(index) && Object.values(index.chapters).some(entry => entry.status === 'done')
+      // Missing scope with nothing missing: just re-summarize.
+      if (!hasDone) {
         throw new WorkshopError('nothing-to-analyze', '没有需要分析的缺失章节。可用 scope=all 重分析全部，或 scope=selected 重分析选定章。')
       }
     }
     const job = {
       schemaVersion: 1, jobId: `ajob_${Date.now().toString(36)}_${randomShortId(3)}`, workId, kind: 'analysis',
       scope, targets, includeSummary, status: 'queued', stage: 'queued',
+      ...(normalizeModelOverride(input.modelOverride ?? input.override) ? { modelOverride: normalizeModelOverride(input.modelOverride ?? input.override) } : {}),
       totalChapters: targets.length, completedChapters: 0, failedChapters: 0,
       totalSegments: 0, completedSegments: 0,
       currentChapterId: null, currentSegmentId: null,
@@ -1408,9 +1849,16 @@ export function createAnalysisService({ store, models, knowledge }) {
     }
     const controller = new AbortController()
     const entry = { job, controller, done: null, signal: controller.signal }
+    // Another request may have started while we were reading the index.
+    if (active.has(workId)) throw new WorkshopError('work-busy', '这部作品已有拆书任务，请查进度。')
     active.set(workId, entry)
-    await ensureDir(jobsDir(workId))
-    await persistJob(job)
+    try {
+      await ensureDir(jobsDir(workId))
+      await persistJob(job)
+    } catch (error) {
+      if (active.get(workId) === entry) active.delete(workId)
+      throw error
+    }
     entry.done = runJob(entry).catch(async error => {
       job.status = controller.signal.aborted ? 'cancelled' : 'failed'
       job.stage = job.status
@@ -1468,6 +1916,7 @@ export function createAnalysisService({ store, models, knowledge }) {
           job.status = 'failed'
           job.stage = 'summary-failed'
           job.finishedAt = nowIso()
+          await recordUsage(job)
           await persistJob(job)
           return job
         }
@@ -1490,6 +1939,7 @@ export function createAnalysisService({ store, models, knowledge }) {
       job.stage = job.status
       job.error = cancelled ? { code: 'cancelled', message: errorText(error, '分析已停止。') } : errorInfo(error)
       job.finishedAt = nowIso()
+      await recordUsage(job)
       await persistJob(job).catch(() => {})
       return job
     }
@@ -1537,9 +1987,10 @@ export function createAnalysisService({ store, models, knowledge }) {
     }
   }
 
-  async function getProgress(workId) {
-    const { work, chapters } = await store.getWork(workId)
-    const index = await ensureIndex(workId)
+  async function getProgress(workId, preloaded = {}) {
+    const opened = preloaded.opened || await store.getWork(workId)
+    const chapters = opened.chapters
+    const index = await ensureIndex(workId, { chapterIds: chapters.map(ch => ch.id) })
     const entry = active.get(workId)
     const activeJob = entry ? serializeJob(entry.job) : null
     const lastJobs = await listJobs(workId, 2)
@@ -1563,7 +2014,9 @@ export function createAnalysisService({ store, models, knowledge }) {
       else if (row.status === 'failed') counts.failed += 1
       else counts.pending += 1
     }
-    const summaryBase = await readSummaryBase(workId)
+    const summaryBase = Object.prototype.hasOwnProperty.call(preloaded, 'summaryBase')
+      ? preloaded.summaryBase
+      : await readSummaryBase(workId)
     const summaryCoverage = summaryBase?.coverage || null
     const doneIds = rows.filter(row => row.status === 'done').map(row => row.chapterId)
     const summaryIds = Array.isArray(summaryCoverage?.analyzedChapterIds) ? summaryCoverage.analyzedChapterIds : null
@@ -1608,9 +2061,10 @@ export function createAnalysisService({ store, models, knowledge }) {
   }
 
   async function getArchive(workId, options = {}) {
-    const progress = await getProgress(workId)
-    const summary = await getEffectiveSummary(workId)
-    const deepReads = await listDeepReads(workId)
+    const summaryBase = await readSummaryBase(workId)
+    const progress = await getProgress(workId, { summaryBase })
+    const summary = summaryBase ? applyRevisions(summaryBase, await readRevisions(workId)) : null
+    const deepReads = options.includeDeepReads === false ? [] : await listDeepReads(workId)
     const out = {
       workId,
       progress: summary ? { ...progress, summary: { ...progress.summary, exists: true } } : progress,
@@ -1718,6 +2172,8 @@ export function createAnalysisService({ store, models, knowledge }) {
     let chapterText = ''
     let chapterFullText = ''
     let segments = null
+    let candidateBlocks = null
+    let topicTextsById = null
     if (chapterId) {
       chapter = chapterById.get(chapterId)
       if (!chapter) throw new WorkshopError('chapter-not-found', `找不到章节：${chapterId}`)
@@ -1738,15 +2194,19 @@ export function createAnalysisService({ store, models, knowledge }) {
       }
     } else {
       const tokens = keywordTokens(topic)
-      const index = await ensureIndex(workId)
+      const index = await ensureIndex(workId, { chapterIds: chapters.map(ch => ch.id) })
       const scored = []
+      // Keep the raw chapter texts read for scoring so evidence verification
+      // below does not read the whole book a second time.
+      topicTextsById = new Map()
       for (const ch of chapters) {
-        let chapterSource = ''
+        let rawSource = ''
         try {
-          if (ch.original) chapterSource = (await store.readChapterText(workId, ch.id, { versionId: 'original' })).text
-          else chapterSource = (await store.readChapterText(workId, ch.id)).text || ''
-        } catch { chapterSource = '' }
-        chapterSource = normalizeText(chapterSource)
+          if (ch.original) rawSource = (await store.readChapterText(workId, ch.id, { versionId: 'original' })).text
+          else rawSource = (await store.readChapterText(workId, ch.id)).text || ''
+        } catch { rawSource = '' }
+        topicTextsById.set(ch.id, rawSource)
+        const chapterSource = normalizeText(rawSource)
         const record = await readChapterRecord(workId, ch.id)
         const haystack = `${ch.title}\n${chapterSource}\n${record ? JSON.stringify(record.merged || {}) : ''}`.toLowerCase()
         let score = 0
@@ -1784,7 +2244,7 @@ export function createAnalysisService({ store, models, knowledge }) {
         ].filter(Boolean).join('\n'))
       }
       chapterText = ''
-      input._candidates = blocks
+      candidateBlocks = blocks
     }
     const summaryBrief = summary
       ? [
@@ -1794,25 +2254,30 @@ export function createAnalysisService({ store, models, knowledge }) {
       : ''
     const { system, prompt } = buildDeepReadPrompt({
       work, topic, chapter, segments,
-      candidates: (input._candidates || []).map(block => ({ block })),
+      candidates: (candidateBlocks || []).map(block => ({ block })),
       summaryBrief, chapterText: chapterText.slice(0, 12000),
     })
     const attempts = []
     const parsed = await modelCallWithRetry({
       attempts, meta: { chapterId: chapterId || null, segmentId: segmentId || null }, system, prompt,
-      signal: input.signal, maxTokens: DEEP_READ_MAX_TOKENS, parse: call => call.json,
+      modelOverride: normalizeModelOverride(input.modelOverride), signal: input.signal, maxTokens: DEEP_READ_MAX_TOKENS, parse: call => call.json,
     })
     const attempt = attempts[attempts.length - 1]
     await store.appendUsageRecord({
       at: nowIso(), workId, chapterId: chapterId || null, jobId: null, stage: 'deep-read', attempt: 1,
-      provider: attempt?.provider || '', model: attempt?.model || '', status: 'done', finishKind: 'stop', usage: attempt?.usage || null,
+      requestId: `${workId}:deep-read:${Date.now().toString(36)}:${randomShortId(3)}`,
+      role: 'primary', provider: attempt?.provider || '', model: attempt?.model || '',
+      source: attempt?.source || '', requested: attempt?.requested || undefined,
+      hostConfirmed: false, hostActualModel: null, usageKnown: attempt?.usageKnown === true,
+      status: 'done', finishKind: 'stop', usage: attempt?.usage || null,
     }).catch(() => {})
     const source = parsed && typeof parsed === 'object' ? parsed : {}
     // Build allowed text lookup for evidence verification.
-    const allowedChapterIds = chapterId ? [chapterId] : (input._candidates ? chapters.map(ch => ch.id) : [])
+    const allowedChapterIds = chapterId ? [chapterId] : (candidateBlocks ? chapters.map(ch => ch.id) : [])
     const textsById = new Map()
     for (const id of new Set(allowedChapterIds)) {
       if (id === chapterId) { textsById.set(id, chapterFullText || chapterText); continue }
+      if (topicTextsById?.has(id)) { textsById.set(id, topicTextsById.get(id)); continue }
       try {
         const ch = chapterById.get(id)
         textsById.set(id, ch.original ? (await store.readChapterText(workId, id, { versionId: 'original' })).text : (await store.readChapterText(workId, id)).text)
@@ -1861,8 +2326,10 @@ export function createAnalysisService({ store, models, knowledge }) {
     const q = String(query || '').trim()
     if (!q) throw new WorkshopError('invalid-input', '请提供要检索的关键词或问题。')
     const limit = clampInteger(options.limit, 1, 30, 8)
-    const summary = await getEffectiveSummary(workId)
-    const progress = await getProgress(workId)
+    const summaryBase = await readSummaryBase(workId)
+    const summary = summaryBase ? applyRevisions(summaryBase, await readRevisions(workId)) : null
+    const opened = await store.getWork(workId)
+    const progress = await getProgress(workId, { opened, summaryBase })
     const tokens = keywordTokens(q)
     const lower = q.toLowerCase()
     const scoreText = value => {
@@ -1892,7 +2359,7 @@ export function createAnalysisService({ store, models, knowledge }) {
         if (score > 0) hits.push({ type: 'deepRead', id: deep.id, title: deep.title, score, text: [deep.focus, deep.verdict, ...(deep.mechanisms || [])].filter(Boolean).join('；').slice(0, 1200) })
       }
     }
-    const { chapters } = await store.getWork(workId)
+    const chapters = opened.chapters
     for (const ch of chapters) {
       const record = await readChapterRecord(workId, ch.id)
       if (!record || record.status !== 'done') continue
@@ -1924,11 +2391,503 @@ export function createAnalysisService({ store, models, knowledge }) {
     }
   }
 
+  // ----- special learning: queue, run, resume, cancel, view -----
+
+  async function queueSpecialLearning(input = {}) {
+    const workId = String(input.workId || '').trim()
+    if (!workId) throw new WorkshopError('invalid-input', '专项学习需要 workId。')
+    const opened = await store.getWork(workId)
+    const { work, chapters } = opened
+    const chapterId = typeof input.chapterId === 'string' ? input.chapterId.trim() : ''
+    if (!chapterId) throw new WorkshopError('invalid-input', '专项学习需要 chapterId（章节）。')
+    const chapter = chapters.find(ch => ch.id === chapterId)
+    if (!chapter) throw new WorkshopError('chapter-not-found', `找不到章节：${chapterId}`)
+    const question = normalizeLearningQuestion(input.question)
+    if (!question) throw new WorkshopError('invalid-input', '专项学习需要非空的 question（学习问题）。')
+    const dimension = normalizeLearningDimension(input.dimension)
+    const draft = input.draft === true || input.source === 'draft' || input.dirty === true
+    const locator = normalizeLearningLocator(input.locator)
+    const offsetStart = Number(input.locatorStart)
+    const offsetEnd = Number(input.locatorEnd)
+    const hasOffsets = Number.isInteger(offsetStart) && Number.isInteger(offsetEnd)
+      && offsetStart >= 0 && offsetEnd > offsetStart
+    let versionId = null
+    let versionLabel = ''
+    let source = ''
+    let rangeStart = null
+    let rangeEnd = null
+    let fullRangeText = ''
+    let selectionText = ''
+    if (draft) {
+      const rawSelection = normalizeText(input.selectionText ?? '')
+      if (!rawSelection.trim()) {
+        throw new WorkshopError('invalid-input', '未保存草稿选区缺少文本（selectionText 为空），无法加入专项学习。')
+      }
+      selectionText = rawSelection
+      fullRangeText = rawSelection
+      source = 'draft'
+      versionId = null
+      versionLabel = text(input.versionLabel, 80) || '未保存草稿'
+      if (locator) {
+        rangeStart = Math.min(locator.anchor, locator.head)
+        rangeEnd = Math.max(locator.anchor, locator.head)
+      } else if (hasOffsets) {
+        rangeStart = offsetStart
+        rangeEnd = offsetStart + rawSelection.length
+      }
+    } else {
+      const wantedVersion = input.versionId === undefined || input.versionId === null ? '' : String(input.versionId).trim()
+      const wantOriginal = input.source === 'original' || wantedVersion === 'original'
+      let read
+      if (wantOriginal) read = await store.readChapterText(workId, chapterId, { versionId: 'original' })
+      else if (wantedVersion) read = await store.readChapterText(workId, chapterId, { versionId: wantedVersion })
+      else read = await store.readChapterText(workId, chapterId)
+      const fullText = normalizeText(read.text || '')
+      if (!fullText.trim()) throw new WorkshopError('no-chapter-text', '所选章节/版本没有可学习的正文。')
+      source = read.source === 'original' ? 'original' : 'version'
+      versionId = source === 'original' ? 'original' : (read.versionId || wantedVersion)
+      versionLabel = text(input.versionLabel, 80)
+        || (source === 'original' ? '原文' : text(read.version?.note || read.version?.kind, 80) || versionId)
+      const selectionProvided = Object.prototype.hasOwnProperty.call(input, 'selectionText')
+        && input.selectionText !== undefined && input.selectionText !== null
+      const selText = normalizeText(input.selectionText ?? '')
+      if (selectionProvided && !selText.trim()) {
+        throw new WorkshopError('invalid-input', 'selectionText 为空；已保存正文请指定有效的选段、片段或偏移。')
+      }
+      if (selText.trim()) {
+        const found = locateQuote(fullText, selText)
+        if (found) {
+          rangeStart = found.start
+          rangeEnd = found.end
+          fullRangeText = fullText.slice(found.start, found.end)
+        } else if (hasOffsets && offsetEnd <= fullText.length
+          && normalizeQuoteText(fullText.slice(offsetStart, offsetEnd)) === normalizeQuoteText(selText)) {
+          rangeStart = offsetStart
+          rangeEnd = offsetEnd
+          fullRangeText = fullText.slice(offsetStart, offsetEnd)
+        } else {
+          throw new WorkshopError('selection-not-found', '选段文本在该版本中找不到，可能所选版本或正文已变化；请重新选择后再交给学徒。')
+        }
+      } else if (hasOffsets) {
+        if (offsetEnd > fullText.length) throw new WorkshopError('invalid-input', '选区偏移超出所选版本正文长度。')
+        rangeStart = offsetStart
+        rangeEnd = offsetEnd
+        fullRangeText = fullText.slice(offsetStart, offsetEnd)
+      } else {
+        const segId = typeof input.segmentId === 'string' ? input.segmentId.trim() : ''
+        if (segId) {
+          const segments = segmentChapterText(fullText)
+          const seg = segments.find(item => item.id === segId)
+          if (!seg) throw new WorkshopError('segment-not-found', `本章没有片段：${segId}。可用：${segments.map(s => s.id).join('、')}。`)
+          rangeStart = seg.start
+          rangeEnd = seg.end
+          fullRangeText = fullText.slice(seg.start, seg.end)
+        } else {
+          rangeStart = 0
+          rangeEnd = fullText.length
+          fullRangeText = fullText
+        }
+      }
+      if (!fullRangeText.trim()) throw new WorkshopError('no-chapter-text', '所选范围没有可学习的文字。')
+    }
+    const segmentId = typeof input.segmentId === 'string' && input.segmentId.trim()
+      ? input.segmentId.trim().slice(0, 20) : null
+    const targetQuote = fullRangeText.slice(0, SPECIAL_MAX_CHARS)
+    const truncated = targetQuote.length < fullRangeText.length
+    const textStart = rangeStart ?? (draft ? null : 0)
+    const queueCoverage = {
+      chars: targetQuote.length,
+      start: textStart,
+      end: textStart !== null ? textStart + targetQuote.length : null,
+      complete: false,
+      note: truncated
+        ? `选段共 ${fullRangeText.length} 字，超过单次专项学习上限 ${SPECIAL_MAX_CHARS} 字；只定位到前 ${targetQuote.length} 字，其余部分未学。`
+        : '已定位文本范围，尚未分析。',
+      analyzedAt: null,
+    }
+    const identity = draft
+      ? [workId, chapterId, 'draft', locator ? `${locator.anchor}:${locator.head}` : '',
+        rangeStart ?? '', rangeEnd ?? '', sha1(selectionText), question, dimension].join('|')
+      : [workId, chapterId, 'saved', source, versionId, rangeStart, rangeEnd, question, dimension].join('|')
+    const id = `slt_${sha1(identity).slice(0, 16)}`
+    return specialLocks.run(workId, async () => {
+      const doc = await readSpecialDoc(workId)
+      const existing = doc.targets.find(target => target.id === id)
+      if (existing) {
+        if (['failed', 'paused'].includes(existing.status)) {
+          existing.status = 'pending'
+          existing.error = null
+          existing.jobId = null
+          existing.updatedAt = nowIso()
+          await writeSpecialDoc(workId, doc)
+        }
+        const jobs = await listSpecialLearningJobs(workId, 8)
+        return {
+          workId, target: clone(existing), created: false, duplicate: true,
+          learning: buildSpecialLearningView(workId, opened, doc, jobs),
+        }
+      }
+      const now = nowIso()
+      const target = {
+        id, workId, question, dimension, chapterId, chapterTitle: chapter.title || chapterId,
+        versionId, versionLabel, source, draft, segmentId, locator: locator || null,
+        quote: targetQuote, truncated,
+        ...(draft ? { selectionText } : {}),
+        status: 'pending', jobId: null, error: null, items: [], summary: '',
+        coverage: queueCoverage, createdAt: now, updatedAt: now,
+      }
+      doc.targets.push(target)
+      await writeSpecialDoc(workId, doc)
+      const jobs = await listSpecialLearningJobs(workId, 8)
+      return {
+        workId, target: clone(target), created: true, duplicate: false,
+        learning: buildSpecialLearningView(workId, opened, doc, jobs),
+      }
+    })
+  }
+
+  async function startSpecialLearning(input = {}) {
+    const workId = String(input.workId || '').trim()
+    if (!workId) throw new WorkshopError('invalid-input', '专项学习需要 workId。')
+    await store.getWork(workId)
+    if (activeSpecial.has(workId)) {
+      const busyId = activeSpecial.get(workId).job.jobId
+      throw new WorkshopError('work-busy', `这部作品已有专项学习在进行（${busyId}）。请等待完成、暂停，或稍后再试。`, { jobId: busyId })
+    }
+    const force = input.force === true
+    let selectedIds = null
+    if (input.targetIds !== undefined && input.targetIds !== null) {
+      if (!Array.isArray(input.targetIds)) throw new WorkshopError('invalid-input', 'targetIds 必须是数组。')
+      selectedIds = [...new Set(input.targetIds.filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))]
+      if (selectedIds.length === 0) throw new WorkshopError('invalid-input', 'targetIds 不能为空。')
+    }
+    let snapshot = null
+    await specialLocks.run(workId, async () => {
+      const doc = await readSpecialDoc(workId)
+      if (doc.targets.length === 0) {
+        throw new WorkshopError('nothing-to-learn', '还没有专项学习目标；请先把选段交给学徒（只排队，不调用模型）。')
+      }
+      if (selectedIds) {
+        const missing = selectedIds.filter(id => !doc.targets.some(target => target.id === id))
+        if (missing.length > 0) throw new WorkshopError('target-not-found', `找不到专项学习目标：${missing.join('、')}`)
+      }
+      const scope = selectedIds ? doc.targets.filter(target => selectedIds.includes(target.id)) : doc.targets
+      const candidates = force
+        ? scope
+        : scope.filter(target => ['pending', 'paused', 'failed', 'running'].includes(target.status))
+      if (candidates.length === 0) {
+        throw new WorkshopError('nothing-to-learn', '没有待学、暂停或失败的专项目标；已完成且同范围、问题、维度、版本的目标会默认跳过（重学请传 force:true）。')
+      }
+      const now = nowIso()
+      const jobId = `sjob_${Date.now().toString(36)}_${randomShortId(3)}`
+      for (const target of candidates) {
+        target.status = 'pending'
+        target.error = null
+        target.jobId = jobId
+        target.updatedAt = now
+        if (force) {
+          target.items = []
+          target.summary = ''
+          if (target.coverage && typeof target.coverage === 'object') {
+            target.coverage = {
+              ...target.coverage,
+              complete: false,
+              analyzedAt: null,
+              note: target.truncated
+                ? `选段超过单次专项学习上限 ${SPECIAL_MAX_CHARS} 字；重新学习也只覆盖前 ${target.quote?.length || target.coverage.chars || SPECIAL_MAX_CHARS} 字，其余部分未学。`
+                : '已重新排队，尚未分析。',
+            }
+          }
+        }
+      }
+      await writeSpecialDoc(workId, doc)
+      const job = {
+        schemaVersion: 1, jobId, workId, kind: 'special-learning', scope: 'special',
+        ...(normalizeModelOverride(input.modelOverride ?? input.override) ? { modelOverride: normalizeModelOverride(input.modelOverride ?? input.override) } : {}),
+        targetIds: candidates.map(target => target.id),
+        completedTargets: [], failedTargets: [], totalTargets: candidates.length,
+        status: 'queued', stage: 'queued', attempts: [], calls: 0, actual: null, usage: null, error: null,
+        createdAt: now, startedAt: null, finishedAt: null, updatedAt: now,
+      }
+      await persistSpecialJob(job)
+      const controller = new AbortController()
+      const entry = { job, controller, done: null, signal: controller.signal }
+      activeSpecial.set(workId, entry)
+      snapshot = clone(job)
+      entry.done = runSpecialJob(entry).catch(async error => {
+        const aborted = controller.signal.aborted || isCancelledError(error)
+        await specialLocks.run(workId, async () => {
+          const currentDoc = await readSpecialDoc(workId)
+          let changed = false
+          for (const target of currentDoc.targets) {
+            if (target.jobId === job.jobId && ['pending', 'running'].includes(target.status)) {
+              target.status = aborted ? 'paused' : 'failed'
+              target.error = aborted ? null : errorInfo(error)
+              target.updatedAt = nowIso()
+              changed = true
+            }
+          }
+          if (changed) await writeSpecialDoc(workId, currentDoc)
+          job.status = aborted ? 'paused' : 'failed'
+          job.stage = job.status
+          job.error = aborted ? null : errorInfo(error)
+          job.finishedAt = nowIso()
+          await persistSpecialJob(job).catch(() => {})
+        })
+        return job
+      }).finally(() => {
+        if (activeSpecial.get(workId) === entry) activeSpecial.delete(workId)
+      })
+    })
+    return snapshot
+  }
+
+  async function runSpecialJob(entry) {
+    const { job, controller } = entry
+    const signal = controller.signal
+    try {
+      const opened = await store.getWork(job.workId)
+      const chapterById = new Map((opened.chapters || []).map(ch => [ch.id, ch]))
+      job.status = 'running'
+      job.startedAt = nowIso()
+      job.stage = 'special-learning'
+      await persistSpecialJob(job)
+      for (let index = 0; index < job.targetIds.length; index += 1) {
+        if (signal.aborted) throw cancelledError()
+        const targetId = job.targetIds[index]
+        let target = null
+        await specialLocks.run(job.workId, async () => {
+          const doc = await readSpecialDoc(job.workId)
+          target = doc.targets.find(item => item.id === targetId) || null
+          if (!target) return
+          target.status = 'running'
+          target.jobId = job.jobId
+          target.error = null
+          target.updatedAt = nowIso()
+          await writeSpecialDoc(job.workId, doc)
+        })
+        if (!target) {
+          if (!job.failedTargets.includes(targetId)) job.failedTargets.push(targetId)
+          job.error = { code: 'target-not-found', message: `专项学习目标 ${targetId} 已不存在。` }
+          await persistSpecialJob(job)
+          continue
+        }
+        const chapter = chapterById.get(target.chapterId) || { id: target.chapterId, title: target.chapterTitle || target.chapterId }
+        const targetText = (target.draft ? (target.selectionText || target.quote || '') : (target.quote || '')).slice(0, SPECIAL_MAX_CHARS)
+        job.stage = `learning:${index + 1}/${job.targetIds.length}`
+        await persistSpecialJob(job)
+        const attemptCountBefore = job.attempts.length
+        try {
+          if (!targetText.trim()) throw new WorkshopError('no-chapter-text', '目标选段文本为空，无法学习。')
+          const { system, prompt } = buildSpecialLearningPrompt({ work: opened.work, chapter, target, targetText })
+          const parsed = await modelCallWithRetry({
+            attempts: job.attempts,
+            meta: { chapterId: target.chapterId, segmentId: target.segmentId || null, targetId: target.id },
+            jobId: job.jobId, modelOverride: job.modelOverride,
+            system, prompt, signal, maxTokens: SPECIAL_LEARNING_MAX_TOKENS, parse: call => call.json,
+          })
+          const attempt = job.attempts[job.attempts.length - 1]
+          if (attempt) {
+            addJobCall(job, attempt)
+            await recordUsage(job, target)
+          }
+          const normalized = normalizeSpecialLearningResult(parsed, { target, targetText })
+          const analyzedAt = nowIso()
+          await specialLocks.run(job.workId, async () => {
+            const currentDoc = await readSpecialDoc(job.workId)
+            const current = currentDoc.targets.find(item => item.id === targetId)
+            if (current) {
+              current.status = 'done'
+              current.error = null
+              current.jobId = job.jobId
+              current.items = normalized.items
+              current.summary = normalized.summary
+              const start = current.coverage?.start ?? (current.draft ? null : 0)
+              current.coverage = {
+                chars: targetText.length,
+                start,
+                end: start !== null && start !== undefined ? start + targetText.length : null,
+                complete: current.truncated !== true,
+                note: current.truncated === true
+                  ? `选段超过单次上限 ${SPECIAL_MAX_CHARS} 字，本次只覆盖前 ${targetText.length} 字，其余未学（分析未覆盖完整选区）。`
+                  : (current.draft
+                    ? '已按提交的未保存草稿选段文本分析一次；未保存为正式版本，也不代表已核对编辑器最新草稿。'
+                    : '已按所选版本与范围分析一次。'),
+                analyzedAt,
+              }
+              current.updatedAt = analyzedAt
+            }
+            await writeSpecialDoc(job.workId, currentDoc)
+            if (!job.completedTargets.includes(targetId)) job.completedTargets.push(targetId)
+            job.failedTargets = job.failedTargets.filter(id => id !== targetId)
+            job.stage = `learning:${index + 1}/${job.targetIds.length}`
+            await persistSpecialJob(job)
+          })
+        } catch (error) {
+          if (isCancelledError(error) || signal.aborted) {
+            if (job.attempts.length > attemptCountBefore) {
+              const cancelledAttempt = job.attempts[job.attempts.length - 1]
+              if (cancelledAttempt) await recordUsage(job, target)
+            }
+            throw cancelledError()
+          }
+          if (job.attempts.length > attemptCountBefore) {
+            const lastAttempt = job.attempts[job.attempts.length - 1]
+            if (lastAttempt) {
+              addJobCall(job, lastAttempt)
+              await recordUsage(job, target)
+            }
+          }
+          const failure = errorInfo(error)
+          await specialLocks.run(job.workId, async () => {
+            const currentDoc = await readSpecialDoc(job.workId)
+            const current = currentDoc.targets.find(item => item.id === targetId)
+            if (current) {
+              current.status = 'failed'
+              current.error = failure
+              current.jobId = job.jobId
+              current.updatedAt = nowIso()
+            }
+            await writeSpecialDoc(job.workId, currentDoc)
+            if (!job.failedTargets.includes(targetId)) job.failedTargets.push(targetId)
+            job.completedTargets = job.completedTargets.filter(id => id !== targetId)
+            job.error = failure
+            await persistSpecialJob(job)
+          })
+        }
+      }
+      if (job.failedTargets.length > 0) {
+        const ok = job.completedTargets.length
+        job.status = 'failed'
+        job.stage = 'failed'
+        const detail = job.error?.message ? `最近一次错误：${job.error.message}` : ''
+        job.error = ok > 0
+          ? {
+              code: 'some-targets-failed',
+              message: `${job.failedTargets.length} 个目标学习失败；已完成 ${ok} 个结果已保留，可续学未完成目标。${detail}`,
+            }
+          : {
+              code: 'all-targets-failed',
+              message: detail ? `本次没有成功完成的目标；${detail}` : '本次没有成功完成的目标；失败详情见各目标。',
+              ...(job.error?.code ? { targetErrorCode: job.error.code } : {}),
+            }
+      } else {
+        job.status = 'done'
+        job.stage = 'done'
+        job.error = null
+      }
+      job.finishedAt = nowIso()
+      await persistSpecialJob(job)
+      return job
+    } catch (error) {
+      const paused = controller.signal.aborted || isCancelledError(error)
+      await specialLocks.run(job.workId, async () => {
+        const currentDoc = await readSpecialDoc(job.workId)
+        let changed = false
+        for (const target of currentDoc.targets) {
+          if (target.jobId === job.jobId && ['pending', 'running'].includes(target.status)) {
+            target.status = paused ? 'paused' : 'failed'
+            target.error = paused ? null : errorInfo(error)
+            target.updatedAt = nowIso()
+            changed = true
+          }
+        }
+        if (changed) await writeSpecialDoc(job.workId, currentDoc)
+        job.status = paused ? 'paused' : 'failed'
+        job.stage = job.status
+        job.error = paused ? null : errorInfo(error)
+        job.finishedAt = nowIso()
+        await persistSpecialJob(job).catch(() => {})
+      })
+      return job
+    }
+  }
+
+  async function cancelSpecialLearning(workId, jobId) {
+    const id = typeof jobId === 'string' ? jobId.trim() : ''
+    const entry = activeSpecial.get(workId)
+    if (entry && (!id || entry.job.jobId === id)) {
+      entry.controller.abort()
+      try { await entry.done } catch {}
+      return clone(entry.job)
+    }
+    if (!id) return null
+    let job
+    try { job = await readSpecialJob(workId, id) } catch { return null }
+    if (!['queued', 'running'].includes(job.status)) return clone(job)
+    return specialLocks.run(workId, async () => {
+      const current = await readJson(join(specialJobsDir(workId), `${id}.json`), null)
+      if (!current) return null
+      if (!['queued', 'running'].includes(current.status)) return clone(current)
+      const doc = await readSpecialDoc(workId)
+      let changed = false
+      for (const target of doc.targets) {
+        if (target.jobId === id && ['pending', 'running'].includes(target.status)) {
+          target.status = 'paused'
+          target.error = null
+          target.updatedAt = nowIso()
+          changed = true
+        }
+      }
+      if (changed) await writeSpecialDoc(workId, doc)
+      current.status = 'paused'
+      current.stage = 'paused'
+      current.error = null
+      current.finishedAt = nowIso()
+      await persistSpecialJob(current)
+      return clone(current)
+    })
+  }
+
+  async function getSpecialLearning(workId) {
+    const opened = await store.getWork(workId)
+    // If an active job finishes between reading targets and reading the active
+    // map, the view could pair old target statuses with activeJob:null. Re-read
+    // once so pollers get a consistent snapshot instead of a one-poll flicker.
+    let view = null
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const hadActive = activeSpecial.has(workId)
+      const doc = await readSpecialDoc(workId)
+      const jobs = await listSpecialLearningJobs(workId, 8)
+      view = buildSpecialLearningView(workId, opened, doc, jobs)
+      if (Boolean(view.activeJob) === hadActive || attempt === 1) return view
+    }
+    return view
+  }
+
   async function dispose() {
     for (const [workId, entry] of active.entries()) {
       entry.controller.abort()
       try { await entry.done } catch {}
       active.delete(workId)
+    }
+    for (const [workId, entry] of [...activeSpecial.entries()]) {
+      entry.controller.abort()
+      try { await entry.done } catch {}
+      try {
+        await specialLocks.run(workId, async () => {
+          const persisted = await readJson(join(specialJobsDir(workId), `${entry.job.jobId}.json`), null)
+          if (persisted && ['queued', 'running'].includes(persisted.status)) {
+            const doc = await readSpecialDoc(workId)
+            let changed = false
+            for (const target of doc.targets) {
+              if (target.jobId === persisted.jobId && ['pending', 'running'].includes(target.status)) {
+                target.status = 'paused'
+                target.error = null
+                target.updatedAt = nowIso()
+                changed = true
+              }
+            }
+            if (changed) await writeSpecialDoc(workId, doc)
+            persisted.status = 'paused'
+            persisted.stage = 'paused'
+            persisted.error = null
+            persisted.finishedAt = nowIso()
+            await persistSpecialJob(persisted)
+          }
+        })
+      } catch {}
+      activeSpecial.delete(workId)
     }
   }
 
@@ -1952,6 +2911,48 @@ export function createAnalysisService({ store, models, knowledge }) {
         await writeJsonAtomic(join(jobsDir(entry.name), `${job.jobId}.json`), job)
         recovered += 1
       }
+      // Special learning jobs live under analysis/special/jobs and are paused
+      // (not failed) so completed targets stay done and the rest can resume.
+      let specialJobs = []
+      try { specialJobs = await listSpecialLearningJobs(entry.name, 50) } catch { specialJobs = [] }
+      let specialDocChanged = false
+      let specialDoc = null
+      const ensureSpecialDoc = async () => {
+        if (!specialDoc) specialDoc = await readSpecialDoc(entry.name)
+        return specialDoc
+      }
+      for (const job of specialJobs) {
+        if (job.status !== 'queued' && job.status !== 'running') continue
+        const doc = await ensureSpecialDoc()
+        for (const target of doc.targets) {
+          if (target.jobId === job.jobId && ['pending', 'running'].includes(target.status)) {
+            target.status = 'paused'
+            target.error = null
+            target.updatedAt = nowIso()
+            specialDocChanged = true
+          }
+        }
+        job.status = 'paused'
+        job.stage = 'paused'
+        job.finishedAt = nowIso()
+        job.error = {
+          code: 'interrupted',
+          message: '插件重启或重载，专项学习被中断；已完成的目标结果保留，可用 startSpecialLearning 续学未完成目标（或任务中心“续学未完成”）。',
+        }
+        await persistSpecialJob(job)
+        recovered += 1
+      }
+      if (specialDoc) {
+        for (const target of specialDoc.targets) {
+          if (target.status === 'running') {
+            target.status = 'paused'
+            target.error = null
+            target.updatedAt = nowIso()
+            specialDocChanged = true
+          }
+        }
+        if (specialDocChanged) await writeSpecialDoc(entry.name, specialDoc)
+      }
     }
     return recovered
   }
@@ -1959,6 +2960,7 @@ export function createAnalysisService({ store, models, knowledge }) {
   return {
     start, getJob, listJobs, cancel, cancelActive, waitFor, getProgress, getArchive, updateArchive,
     deepRead, searchArchive, getEffectiveSummary, readChapterRecord, ensureIndex, dispose, listDeepReads, recoverInterrupted,
+    queueSpecialLearning, startSpecialLearning, cancelSpecialLearning, getSpecialLearning, listSpecialLearningJobs,
     _internals: { segmentChapterText, locateQuote, normalizeSegmentResult, mergeSegments, applyRevisions, parseJsonLoose },
   }
 }

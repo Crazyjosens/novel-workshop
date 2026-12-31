@@ -2,17 +2,29 @@ import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { WorkshopError, errorInfo, errorText } from './errors.js'
 import { callStageModel, parseJsonObject } from './llm-call.js'
-import { KeyedMutex, clampInteger, normalizeText, nowIso, randomShortId, readJson, writeJsonAtomic } from './util.js'
+import { normalizeModelOverride } from './models.js'
+import {
+  resolveReviewAction, normalizeReviewParagraphs, buildReviewScope, formatReviewScope,
+  findOffsetInScope, applyScopedParagraphRevisions, countOrdinalChars,
+} from './review.js'
+import { KeyedMutex, clampInteger, cleanTechniqueIds, normalizeText, nowIso, randomShortId, readJson, writeJsonAtomic } from './util.js'
+import { formatReviewEvidence } from './review-evidence.js'
+import { normalizeReferenceRequests } from './notes.js'
 
 const OUTLINE_FIELDS = ['summary', 'action', 'motivation', 'conflict', 'causality', 'readerKnown', 'deferredReveal', 'continuity']
 const BATCH_ID_RE = /^batch_[a-z0-9_]+$/
 const MAX_BATCH_CHAPTERS = 60
+const BATCH_REVIEW_TEXT_LIMIT = 16000
 
 const REVIEW_SYSTEM = [
   '你是中文小说工作室的审稿员。只做有证据的局部审读与可选修订，不重写故事、不改主线、不添加新设定。',
   '保留原叙述视角、人物口吻、本书文风与作者已批准的关键约束；不要删掉章内重要情节。',
   '只输出一个 JSON 对象，不要 Markdown 代码围栏，不要解释。',
 ].join('\n')
+
+function expireTaskReferences(batch) {
+  if (batch?.settings && Object.prototype.hasOwnProperty.call(batch.settings, 'references')) delete batch.settings.references
+}
 
 function isCompleteRead(read) {
   if (!read || !String(read.text || '').trim()) return false
@@ -45,12 +57,17 @@ function compactContext(summary) {
   }
 }
 
+function squeezeText(value) {
+  return String(value || '').replace(/\s+/g, '')
+}
+
 /**
  * Optional single-chapter review (also used by batch). When revise=true a
  * revision is saved as a NEW immutable version; the pre-review version stays
  * selected until then and always remains readable.
  */
-export async function reviewChapter({ store, models, blueprint }, workId, chapterId, options = {}) {
+export async function reviewChapter({ store, models, blueprint, reviewEvidence = null }, workId, chapterId, options = {}) {
+  const revise = resolveReviewAction(options) === 'revise'
   const opened = await store.getWork(workId)
   const chapter = opened.chapters.find(item => item.id === chapterId)
   if (!chapter) throw new WorkshopError('chapter-not-found', `找不到章节：${chapterId}`)
@@ -59,6 +76,26 @@ export async function reviewChapter({ store, models, blueprint }, workId, chapte
     : await store.readChapterText(workId, chapterId)
   const original = normalizeText(read.text || '')
   if (!original.trim()) throw new WorkshopError('review-empty-text', '章节没有正文，无法审稿。')
+  const sourceVersionId = read.versionId || (read.source === 'original' ? 'original' : '')
+  if (!sourceVersionId) throw new WorkshopError('review-source-missing', '无法确认要审的正文来源，当前稿保留。')
+  const targetParagraphs = normalizeReviewParagraphs(options.targetParagraphs, original)
+  if (Array.isArray(options.targetParagraphs) && options.targetParagraphs.length > 0 && targetParagraphs.length === 0) {
+    throw new WorkshopError('invalid-input', '指定的段落序号在本文中不存在，无法定位改稿；当前稿保留，请改用选段或核对段落序号。')
+  }
+  const preserveQuotes = (Array.isArray(options.preserveQuotes) ? options.preserveQuotes : [])
+    .filter(item => typeof item === 'string' && item.trim().length >= 2)
+    .map(item => item.trim().slice(0, 1000)).slice(0, 12)
+  const explicitSelection = targetParagraphs.length > 0
+  const { scope, text: promptText } = buildReviewScope(original, {
+    targetParagraphs,
+    maxChars: BATCH_REVIEW_TEXT_LIMIT,
+  })
+  const replacementMode = revise && (explicitSelection || !scope.complete)
+  const allowedOrdinals = explicitSelection
+    ? targetParagraphs.filter(ordinal => scope.completeParagraphs.includes(ordinal))
+    : scope.completeParagraphs
+  const paragraphsMode = revise && replacementMode && allowedOrdinals.length > 0
+  const scopeNote = formatReviewScope(scope)
   let outline = null
   let approval = null
   try {
@@ -71,67 +108,143 @@ export async function reviewChapter({ store, models, blueprint }, workId, chapte
       ['因果', outline.causality], ['读者已知', outline.readerKnown], ['暂缓揭晓', outline.deferredReveal], ['章内约束', outline.constraints]]
       .filter(([, value]) => typeof value === 'string' && value.trim()).map(([label, value]) => `${label}：${value.trim()}`).join('\n')
     : '（本章暂无正式章纲）'
+  let evidenceContext = null
+  if (reviewEvidence && typeof reviewEvidence.collect === 'function') {
+    // Match evidence relevance to the text actually visible to this review
+    // call; the evidence module still filters every item to prior chapters.
+    try { evidenceContext = await reviewEvidence.collect(workId, chapterId, { text: original, visibleText: promptText }) } catch {}
+  }
+  const evidenceBlock = formatReviewEvidence(evidenceContext)
+  const issuesSchema = [{ quote: '原文片段（≤80字，须能在本次提供的原文找到）', problem: '具体问题', suggestion: '局部修改建议' }]
+  const schema = paragraphsMode
+    ? {
+      verdict: 'issues 或 pass', issues: issuesSchema,
+      revisedParagraphs: [{ index: '全局段落序号（从 1 开始，只能修改本次可改段落）', text: '该段修订后的完整文字（不含段号标记）' }],
+    }
+    : {
+      verdict: 'issues 或 pass', issues: issuesSchema,
+      revisedText: !revise
+        ? '（本次只审不改，留空字符串）'
+        : (replacementMode
+          ? '（本次无法安全定位改稿，留空字符串）'
+          : '在保留原文优点与章内重要情节前提下完成必要局部修订后的完整正文；若无需修订留空字符串'),
+    }
+  const rangeInstruction = paragraphsMode
+    ? `【改稿范围：只用 revisedParagraphs 替换原文的指定段落】\n${explicitSelection
+      ? `作者选中的段落：${targetParagraphs.join('、')}；本次可改段落：${allowedOrdinals.join('、')}。相邻段是必要邻文，仅供理解，不得修改。`
+      : `正文超过单次处理上限（${BATCH_REVIEW_TEXT_LIMIT} 字），${scopeNote}。本次可改段落：${allowedOrdinals.join('、')}；未提供的段落不得修改。`}${scope.omittedSelectedParagraphs?.length ? `\n本次未能提供作者选中的段落：${scope.omittedSelectedParagraphs.join('、')}（超出单次上限），不得修改。` : ''}\n其余段落必须原样保留；请返回 [{ index: 全局段号（按非空行从 1 起计）, text: 该段修订后的完整文字 }]，不要返回整章 revisedText，不要包含段号标记。`
+    : (replacementMode && !paragraphsMode
+      ? `【改稿范围】正文单段超过本次可处理上限（${BATCH_REVIEW_TEXT_LIMIT} 字），无法可靠定位改稿，本次只审不改；当前稿保留，请改用选段或拆分段落。`
+      : '')
   const prompt = [
     `【作品】《${opened.work.title}》`,
-    `【章节】${chapter.title}（${chapterId}），当前版本 ${versionKeyOf(read) || '当前稿'}，${original.length} 字`,
+    `【章节】${chapter.title}（${chapterId}），来源版本 ${sourceVersionId}，共 ${original.length} 字（本次提供 ${scope.providedChars} 字）`,
+    `【本次实际审读范围】${scopeNote}${scope.complete ? '' : '。未提供的正文不在本次审读范围，不得假定已审、引用或改动。'}`,
     `【本章章纲与约束】\n${outlineText}${approval?.constraints ? `\n作者批准约束：${approval.constraints}` : ''}`,
+    evidenceBlock,
     options.instructions ? `【本次审稿/修订补充要求】\n${String(options.instructions).slice(0, 2000)}` : '',
-    `【待审正文】\n${original.length > 16000 ? original.slice(0, 16000) : original}`,
-    '【任务】检查人物动机与口吻、情节因果、设定/时间/知情一致性、重复或机械表达，并指出具体原文问题。',
-    `【输出 JSON】\n${JSON.stringify({
-      verdict: 'issues 或 pass',
-      issues: [{ quote: '原文片段（≤80字）', problem: '具体问题', suggestion: '局部修改建议' }],
-      revisedText: options.revise === false ? '（本次只审不改，留空字符串）' : '在保留原文优点与章内重要情节前提下完成必要局部修订后的完整正文；若无需修订留空字符串',
-    }, null, 2)}`,
+    rangeInstruction,
+    preserveQuotes.length > 0
+      ? `【必须逐字保留的原文片段（不得改写、删除或移动得太远）】\n${preserveQuotes.map((quote, index) => `${index + 1}. ${quote.slice(0, 400)}`).join('\n')}`
+      : '',
+    `【待审正文】\n${scope.mode === 'full' ? '' : `【范围提示】${scopeNote}${scope.mode === 'selection' ? '；[段N·可改]/[段N·邻文勿改] 是范围标记，不属于正文' : '；[段N] 是段号标记，不属于正文'}。未提供的正文不得引用或改动。\n`}${promptText}`,
+    '【任务】检查人物动机与口吻、情节因果、设定/时间/知情一致性、重复或机械表达，并指出具体原文问题。' + (paragraphsMode
+      ? ' 然后只对可改段落给出必要的段落级修订，没有必要时 revisedParagraphs 留空数组；不要重写未提供的段落。'
+      : ''),
+    `【输出 JSON】\n${JSON.stringify(schema, null, 2)}`,
     '最多 6 条 issues；每条问题必须有原文依据。不要把个人风格偏好当成硬错。',
   ].filter(Boolean).join('\n\n')
-  const maxTokens = options.revise === false
+  const replacementBudget = paragraphsMode ? countOrdinalChars(original, allowedOrdinals) : original.length
+  const maxTokens = !revise || (replacementMode && !paragraphsMode)
     ? 3200
-    : clampInteger(Math.ceil(original.length * 2.5) + 2500, 4500, 12000, 5500)
-  const result = await callStageModel({ models, stage: 'review', system: REVIEW_SYSTEM, prompt, maxTokens, signal: options.signal })
+    : clampInteger(Math.ceil(replacementBudget * 2.5) + 2500, 4500, 12000, 5500)
+  const modelOverride = normalizeModelOverride(options.modelOverride ?? options.override)
+  const result = await callStageModel({
+    models, stage: 'review', recordStage: 'review', system: REVIEW_SYSTEM, prompt, maxTokens,
+    signal: options.signal, modelOverride: modelOverride || undefined,
+  })
   try {
     await store.appendUsageRecord({
       at: nowIso(), workId, chapterId, jobId: '', attempt: 1,
+      requestId: `batch-review:${workId}:${chapterId}:${Date.now().toString(36)}:${randomShortId(3)}`,
+      stage: 'review', role: 'primary',
       provider: result.route.provider, model: result.route.model,
+      source: result.call?.source || result.route.source || '',
+      requested: result.call?.requested || { provider: result.route.provider, model: result.route.model, source: result.call?.source || result.route.source || '' },
+      hostConfirmed: false, hostActualModel: null,
+      usageKnown: result.call?.usageKnown === true,
       status: 'done', finishKind: result.finishKind || 'stop', usage: result.usage,
-      stage: 'review',
     })
   } catch {}
   const parsed = parseJsonObject(result.text, 'review-format')
-  const issues = (Array.isArray(parsed.issues) ? parsed.issues : []).slice(0, 6).map(item => ({
-    quote: String(item?.quote || '').trim().slice(0, 160),
-    problem: String(item?.problem || '').trim().slice(0, 500),
-    suggestion: String(item?.suggestion || '').trim().slice(0, 500),
-  })).filter(item => item.problem || item.suggestion)
+  const issues = (Array.isArray(parsed.issues) ? parsed.issues : []).slice(0, 6).map(item => {
+    const quote = String(item?.quote || '').trim().slice(0, 160)
+    const offset = findOffsetInScope(original, quote, scope)
+    return {
+      quote,
+      problem: String(item?.problem || '').trim().slice(0, 500),
+      suggestion: String(item?.suggestion || '').trim().slice(0, 500),
+      quoteVerified: offset >= 0,
+      ...(offset >= 0 ? { offset } : {}),
+    }
+  }).filter(item => item.problem || item.suggestion)
   const verdict = parsed.verdict === 'pass' && issues.length === 0 ? 'pass' : 'issues'
-  let revised = typeof parsed.revisedText === 'string' ? normalizeText(parsed.revisedText).trim() : ''
+  let candidate = ''
+  let changedOrdinals = []
   let revisedRejected = ''
   const originalTrimmed = original.trim()
   let savedVersionId = null
-  if (revised && options.revise !== false && revised !== originalTrimmed) {
-    if (revised.length < Math.max(80, Math.floor(originalTrimmed.length * 0.55))) {
-      revisedRejected = '修订稿明显短于原文，疑似截断，已保留原正文。'
-    } else if (revised.length > Math.ceil(originalTrimmed.length * 2.5) + 800) {
-      revisedRejected = '修订稿长度异常膨胀，已保留原正文。'
+  if (revise) {
+    if (replacementMode) {
+      if (!paragraphsMode) {
+        revisedRejected = `正文单段超过本次可处理上限（${BATCH_REVIEW_TEXT_LIMIT} 字），无法可靠定位改稿，已保留当前稿；请改用选段或拆分段落。`
+      } else {
+        const applied = applyScopedParagraphRevisions(original, parsed.revisedParagraphs, allowedOrdinals)
+        if (applied.rejectedReason) revisedRejected = applied.rejectedReason
+        else {
+          candidate = applied.text
+          changedOrdinals = applied.changedOrdinals || []
+        }
+      }
     } else {
-      const saved = await store.saveVersion(workId, chapterId, revised, {
+      candidate = typeof parsed.revisedText === 'string' ? normalizeText(parsed.revisedText).trim() : ''
+    }
+  }
+  if (revise && !revisedRejected && candidate && candidate.trim() !== originalTrimmed) {
+    if (preserveQuotes.length > 0) {
+      const missing = preserveQuotes.filter(quote => !squeezeText(candidate).includes(squeezeText(quote)))
+      if (missing.length > 0) {
+        revisedRejected = `修订稿没有保留作者指定保留的内容（${missing.map(item => `「${item.slice(0, 30)}」`).join('、')}），本次修订未采用，原正文保留。`
+      }
+    }
+    if (!revisedRejected && !replacementMode && candidate.length < Math.max(80, Math.floor(originalTrimmed.length * 0.55))) {
+      revisedRejected = '修订稿明显短于原文，疑似截断，已保留原正文。'
+    } else if (!replacementMode && candidate.length > Math.ceil(originalTrimmed.length * 2.5) + 800) {
+      revisedRejected = '修订稿长度异常膨胀，已保留原正文。'
+    }
+    if (!revisedRejected) {
+      const saved = await store.saveVersion(workId, chapterId, candidate, {
         kind: 'reviewed',
-        source: 'optional-review-revision',
+        source: replacementMode ? 'paragraph-revision' : 'optional-review-revision',
         complete: true,
-        note: `${issues.length ? `审稿修订：${reviewJsonSummary(issues)}` : '审稿修订'}（原版本 ${versionKeyOf(read) || '当前稿'} 保留）`.slice(0, 500),
+        note: `${replacementMode
+          ? `审稿段落修订（第 ${changedOrdinals.join('、')} 段${scope.complete ? '' : `；本次范围：${scopeNote}`}）`
+          : `审稿修订：${issues.length ? reviewJsonSummary(issues) : '未列出问题'}`}（原版本 ${sourceVersionId} 保留）`.slice(0, 500),
       })
       savedVersionId = saved.version.id
     }
   }
-  if (revisedRejected) revised = ''
   return {
     workId, chapterId,
-    originalVersionId: versionKeyOf(read) || null,
-    versionId: savedVersionId || versionKeyOf(read) || null,
+    originalVersionId: sourceVersionId,
+    versionId: savedVersionId || sourceVersionId,
     savedVersionId,
     revised: Boolean(savedVersionId),
     verdict,
     issues,
+    reviewScope: scope,
+    evidenceContext,
+    ...(changedOrdinals.length > 0 ? { changedOrdinals } : {}),
     ...(revisedRejected ? { revisedRejected } : {}),
     usage: result.usage || null,
     route: { provider: result.route.provider, model: result.route.model },
@@ -157,7 +270,7 @@ function emptyChapter(chapter) {
   }
 }
 
-export function createBatchService({ store, runner, models, memory, blueprint }) {
+export function createBatchService({ store, runner, models, memory, blueprint, reviewEvidence = null }) {
   const activeByWork = new Map()
   const locks = new KeyedMutex()
   const batchesDir = workId => join(store.workDir(workId), 'batches')
@@ -356,9 +469,14 @@ export function createBatchService({ store, runner, models, memory, blueprint })
       .map(item => item.constraints).filter(Boolean).join('\n').slice(0, 8000)
     const settings = {
       targetChars: clampInteger(input.targetChars, 300, 6000, 1500),
-      instruction: String(input.instruction || '').trim().slice(0, 2500),
+      instruction: String(input.instruction || '').trim(),
       autoReview: input.autoReview === true,
       reviewInstructions: String(input.reviewInstructions || '').trim().slice(0, 2000),
+      knowledgeIds: cleanTechniqueIds(input.knowledgeIds, 16),
+      excludedKnowledgeIds: cleanTechniqueIds(input.excludedKnowledgeIds, 100),
+      overrideExceptionIds: cleanTechniqueIds(input.overrideExceptionIds, 100),
+      ...(normalizeModelOverride(input.modelOverride ?? input.override) ? { modelOverride: normalizeModelOverride(input.modelOverride ?? input.override) } : {}),
+      references: normalizeReferenceRequests(input.references, { wholeItems: true }),
     }
     const now = nowIso()
     const batchId = `batch_${Date.now().toString(36)}_${randomShortId(3)}`
@@ -436,6 +554,7 @@ export function createBatchService({ store, runner, models, memory, blueprint })
     batch.error = error
     if (status === 'done' || status === 'cancelled') batch.finishedAt = nowIso()
     else if (status === 'running') batch.finishedAt = null
+    if (status === 'done' || status === 'cancelled') expireTaskReferences(batch)
     await persist(batch)
   }
 
@@ -477,8 +596,9 @@ export function createBatchService({ store, runner, models, memory, blueprint })
           if (guard > 400) throw new WorkshopError('batch-loop-guard', '批次处理步数过多，已停止以避免无限循环。')
           if (entry.endRequested) { await finish(batch, 'cancelled'); return }
           if (entry.pauseRequested) { await finish(batch, 'paused', { kind: 'author', chapterId, step: batch.cursor?.step || '', message: '作者暂停了连续生成。' }); return }
-          meta = (await store.getWork(workId)).chapters.find(item => item.id === chapterId) || meta
-          let read = await store.readChapterText(workId, chapterId)
+          const currentOpened = await store.getWork(workId)
+          meta = currentOpened.chapters.find(item => item.id === chapterId) || meta
+          const read = await store.readChapterText(workId, chapterId)
           let effective = versionKeyOf(read)
 
           // Author changed the effective version of this chapter while the
@@ -522,7 +642,7 @@ export function createBatchService({ store, runner, models, memory, blueprint })
           }
 
           if (!['done', 'skipped'].includes(chapter.memoryStatus)) {
-            const stopped = await memoryStep(batch, entry, chapter, meta, chapterId)
+            const stopped = await memoryStep(batch, entry, chapter, meta, chapterId, currentOpened, read)
             if (stopped) return
             continue
           }
@@ -608,6 +728,11 @@ export function createBatchService({ store, runner, models, memory, blueprint })
         targetChars: batch.settings.targetChars,
         instruction: batch.settings.instruction,
         batchId: batch.batchId,
+        knowledgeIds: batch.settings.knowledgeIds || [],
+        excludedKnowledgeIds: batch.settings.excludedKnowledgeIds || [],
+        overrideExceptionIds: batch.settings.overrideExceptionIds || [],
+        ...(batch.settings.modelOverride ? { modelOverride: batch.settings.modelOverride } : {}),
+        references: batch.settings.references || [],
       })
     } catch (error) {
       if (stoppedByAuthor(entry)) { await stopForAuthor(batch, entry, chapter, 'write'); return true }
@@ -649,17 +774,19 @@ export function createBatchService({ store, runner, models, memory, blueprint })
     addEvent(batch, 'review-start', { chapterId, message: '按批次设置进行可选审稿/修订。' })
     await persist(batch)
     try {
-      const result = await reviewChapter({ store, models, blueprint }, batch.workId, chapterId, {
+    const result = await reviewChapter({ store, models, blueprint, reviewEvidence }, batch.workId, chapterId, {
         versionId: chapter.finalVersionId || undefined,
         revise: true,
         instructions: batch.settings.reviewInstructions,
         signal: entry.controller.signal,
+        ...(batch.settings.modelOverride ? { modelOverride: batch.settings.modelOverride } : {}),
       })
       if (stoppedByAuthor(entry)) { await stopForAuthor(batch, entry, chapter, 'review'); return true }
       chapter.reviewStatus = 'done'
       chapter.review = {
         verdict: result.verdict, issues: result.issues, revised: result.revised,
         originalVersionId: result.originalVersionId, savedVersionId: result.savedVersionId,
+        reviewScope: result.reviewScope, changedOrdinals: result.changedOrdinals || [],
         route: result.route, usage: result.usage,
         ...(result.revisedRejected ? { revisedRejected: result.revisedRejected } : {}),
       }
@@ -684,14 +811,14 @@ export function createBatchService({ store, runner, models, memory, blueprint })
     }
   }
 
-  async function memoryStep(batch, entry, chapter, meta, chapterId) {
+  async function memoryStep(batch, entry, chapter, meta, chapterId, opened = null, preRead = null) {
     chapter.status = 'remembering'
     batch.cursor = { chapterId, step: 'memory' }
     chapter.updatedAt = nowIso()
     addEvent(batch, 'memory-start', { chapterId, message: '维护本批次工作记忆（未验收，不改正式记忆）。' })
     await persist(batch)
     try {
-      const read = await store.readChapterText(batch.workId, chapterId)
+      const read = preRead || await store.readChapterText(batch.workId, chapterId)
       const effective = versionKeyOf(read)
       if (!isCompleteRead(read) || !effective) throw new WorkshopError('memory-empty-text', '章节没有完整正文，无法维护记忆。')
       if (chapter.finalVersionId && effective !== chapter.finalVersionId) {
@@ -707,7 +834,9 @@ export function createBatchService({ store, runner, models, memory, blueprint })
       }
       chapter.finalVersionId = effective
       const body = normalizeText(read.text || '')
-      const formal = (await memory.readMemory(batch.workId)).chapters[chapterId]
+      const workOpened = opened || await store.getWork(batch.workId)
+      const formalDoc = await memory.readMemory(batch.workId)
+      const formal = formalDoc.chapters[chapterId]
       let record = null
       let source = 'extracted'
       if (formal && formal.status === 'done' && formal.versionId === effective && formal.textHash === memory.hashText(body)) {
@@ -724,7 +853,10 @@ export function createBatchService({ store, runner, models, memory, blueprint })
           chapterTitle: meta.title, order: meta.order,
           text: body, versionId: effective,
           versionKind: read.version?.kind || read.source || '',
-          priorRecords: await memory.priorRecordsFor(batch.workId, chapterId, { batchId: batch.batchId }),
+          priorRecords: await memory.priorRecordsFor(batch.workId, chapterId, {
+            batchId: batch.batchId, opened: workOpened, memoryDoc: formalDoc, batchDoc: batch,
+          }),
+          opened: workOpened,
         })
       }
       if (stoppedByAuthor(entry)) { await stopForAuthor(batch, entry, chapter, 'memory'); return true }
@@ -788,6 +920,7 @@ export function createBatchService({ store, runner, models, memory, blueprint })
         fresh.finishedAt = nowIso()
         fresh.pauseReason = null
         fresh.cursor = null
+        expireTaskReferences(fresh)
         addEvent(fresh, 'ended', { message: '作者结束了本批次；已生成章节与残稿保留。' })
         await persist(fresh)
       }
@@ -953,7 +1086,7 @@ export function createBatchService({ store, runner, models, memory, blueprint })
       const working = batch.workingMemory.chapters[chapterId]
       let outcome
       if (working && working.status === 'done') {
-        outcome = await memory.promoteWorkingRecord({ workId, chapterId, record: working })
+        outcome = await memory.promoteWorkingRecord({ workId, chapterId, record: working, read })
       } else outcome = { status: 'mismatch' }
       if (outcome.status === 'copied') {
         copied += 1
@@ -961,7 +1094,7 @@ export function createBatchService({ store, runner, models, memory, blueprint })
       } else if (outcome.status === 'empty') {
         results.push({ chapterId, memory: 'empty' })
       } else {
-        const formal = await memory.maintainAfterSave({ workId, chapterId, versionId: effective })
+        const formal = await memory.maintainAfterSave({ workId, chapterId, versionId: effective, read })
         if (formal.status === 'done') { extracted += 1; results.push({ chapterId, memory: 'extracted', versionId: formal.record?.versionId || effective }) }
         else if (formal.status === 'current' || formal.status === 'current-author-edited') { current += 1; results.push({ chapterId, memory: 'current', versionId: formal.record?.versionId || effective }) }
         else if (formal.status === 'failed') { failed += 1; results.push({ chapterId, memory: 'failed', error: formal.error }) }
@@ -984,6 +1117,7 @@ export function createBatchService({ store, runner, models, memory, blueprint })
     batch.pauseReason = null
     batch.error = null
     addEvent(batch, 'accepted', { message: `作者最终验收批次：正式记忆复制 ${copied} 章、更新 ${extracted} 章、已一致 ${current} 章${failed ? `、失败 ${failed} 章（待手动补充/重试）` : ''}。` })
+    expireTaskReferences(batch)
     await persist(batch)
     return { ...(await state(workId, batch.batchId)), acceptanceResults: results, reminders }
   }
@@ -1039,10 +1173,13 @@ export function createBatchService({ store, runner, models, memory, blueprint })
   }
 
   async function review(workId, chapterId, input = {}) {
-    const result = await reviewChapter({ store, models, blueprint }, workId, chapterId, {
-      revise: input.revise !== false,
+    const result = await reviewChapter({ store, models, blueprint, reviewEvidence }, workId, chapterId, {
+      revise: resolveReviewAction(input) === 'revise',
       instructions: String(input.instructions || '').slice(0, 2000),
       versionId: input.versionId || undefined,
+      targetParagraphs: Array.isArray(input.targetParagraphs) ? input.targetParagraphs : [],
+      preserveQuotes: Array.isArray(input.preserveQuotes) ? input.preserveQuotes : [],
+      ...(input.modelOverride ? { modelOverride: input.modelOverride } : {}),
     })
     let memoryUpdate = null
     if (result.savedVersionId) {

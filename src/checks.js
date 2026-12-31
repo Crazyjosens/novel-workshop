@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { WorkshopError, errorText } from './errors.js'
-import { runRenweiDeai } from './renwei-deai.js'
+import { paragraphIndexAt, runRenweiDeai } from './renwei-deai.js'
 import { fingerprint, diffMetrics } from '../vendor/renwei/skills/renwei-style/scripts/lib/fingerprint.mjs'
 import { KeyedMutex, nowIso, readJson, writeJsonAtomic } from './util.js'
 
@@ -143,7 +143,7 @@ export async function runOhStoryChecks(text, options = {}) {
             quote,
             offset,
             line,
-            paragraph: null,
+            paragraph: paragraphIndexAt(source, offset),
             ruleCount: null,
             suggestion: String(item.message || '').slice(0, 500),
             preference: severity === 'advisory',
@@ -165,16 +165,19 @@ export async function runOhStoryChecks(text, options = {}) {
   }
 }
 
-function computeStyleDrift(text, baseline) {
+export function computeStyleDrift(text, baseline) {
   try {
     const current = fingerprint([text], ['current'])
     if (!current.han) return { available: false, note: '当前正文没有可计算的字数。' }
+    const { han, sentence, dialogueRatio, paragraph } = current
+    const summary = { han, sentence, dialogueRatio, paragraph }
     const lowSample = current.han < 800
     const base = baseline?.available !== false ? baseline?.metrics || null : null
     if (!base || !Number(base.han) || base.han < 1500) {
       return {
         available: true,
-        lowSample: lowSample || true,
+        lowSample: true,
+        current: summary,
         currentHan: current.han,
         baselineHan: Number(base?.han) || 0,
         comparison: [],
@@ -188,7 +191,8 @@ function computeStyleDrift(text, baseline) {
     const offItems = comparison.filter(item => item.off)
     return {
       available: true,
-      lowSample: lowSample || base.han < 1500,
+      lowSample,
+      current: summary,
       currentHan: current.han,
       baselineHan: base.han,
       comparison,
@@ -322,12 +326,19 @@ export function createQualityService({ store, analysis }) {
   }
 
   async function getLatest(workId, chapterId, versionId) {
-    if (versionId) return readJson(resultFile(workId, chapterId, versionId), null)
-    let files = []
-    try { files = (await readdir(dir(workId))).filter(name => name.startsWith(`${chapterId}__`) && name.endsWith('.json')) } catch { return null }
+    let files
+    if (versionId) {
+      files = [resultFile(workId, chapterId, versionId)]
+    } else {
+      try {
+        files = (await readdir(dir(workId)))
+          .filter(name => name.startsWith(chapterId + '__') && name.endsWith('.json'))
+          .map(name => join(dir(workId), name))
+      } catch { return null }
+    }
     let newest = null
     for (const name of files) {
-      const value = await readJson(join(dir(workId), name), null)
+      const value = await readJson(name, null)
       if (value && (!newest || String(value.at) > String(newest.at))) newest = value
     }
     if (!newest) return null

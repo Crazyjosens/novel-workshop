@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "sources": [
+    "entry.js",
+    "styles.js",
+    "shared.js",
+    "panel-forms.js",
+    "panel-knowledge.js",
+    "panel-blueprint.js",
+    "panel-memory.js",
+    "panel-review.js",
+    "panel-versions.js",
+    "panel-feedback.js",
+    "apprentice.js",
+    "tasks.js",
+    "workspace-setup.js",
+    "work-info-rail.js",
+    "workspace.js",
+    "tail.js"
+  ]
+}

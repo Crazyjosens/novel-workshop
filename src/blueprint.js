@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { WorkshopError } from './errors.js'
 import {
-  KeyedMutex, cleanOptionalText, clampInteger, ensureDir, normalizeText, nowIso,
+  KeyedMutex, cleanOptionalText, cleanTechniqueIds, clampInteger, ensureDir, normalizeText, nowIso,
   randomShortId, readJson, writeJsonAtomic,
 } from './util.js'
 
@@ -34,10 +34,14 @@ const POSITIONING_FIELDS = Object.freeze({
 const WORLD_FIELDS = Object.freeze({
   setting: 8000,
   rules: 8000,
+  locations: 6000,
   factions: 6000,
+  abilities: 6000,
+  items: 6000,
   history: 6000,
   notes: 6000,
 })
+const WORLD_CUSTOM_FIELDS = Object.freeze({ title: 80, content: 6000 })
 
 const OUTLINE_STRINGS = Object.freeze({
   logline: 3000,
@@ -52,6 +56,7 @@ const OUTLINE_INTEGERS = Object.freeze({
 
 const CHARACTER_FIELDS = Object.freeze({
   name: 120,
+  aliases: 40,
   role: 200,
   identity: 1500,
   desire: 3000,
@@ -64,6 +69,10 @@ const CHARACTER_FIELDS = Object.freeze({
   relationships: 4000,
   notes: 4000,
 })
+const CHARACTER_ALIAS_LIMIT = 24
+const CHARACTER_TEXT_FIELDS = Object.freeze(
+  Object.fromEntries(Object.entries(CHARACTER_FIELDS).filter(([key]) => key !== 'aliases')),
+)
 
 const VOLUME_FIELDS = Object.freeze({
   title: 200,
@@ -90,8 +99,29 @@ const CHAPTER_STRINGS = Object.freeze({
   notes: 4000,
 })
 const CHAPTER_SUBSTANTIVE = ['summary', 'action', 'motivation', 'conflict', 'causality', 'readerKnown', 'deferredReveal', 'continuity']
+// Author-saved, per-chapter scene hints. Kept separate from chapterOutlines
+// (and from the proposals/changes flow) so editing a hint never revokes an
+// outline approval or rewrites chapter goals, text versions or memory.
+const SCENE_HINT_FIELDS = Object.freeze({
+  action: 1500,
+  resistance: 1500,
+  consequence: 1500,
+})
 
-const KNOWLEDGE_FIELDS = ['id', 'name', 'dimension', 'practice', 'whenToUse', 'effect', 'exceptions', 'scope', 'status']
+const DISCUSSION_OPTION_LIMIT = 6
+const DISCUSSION_TEXT_LIMIT = 20000
+const DISCUSSION_CONCLUSION_LIMIT = 6000
+const DISCUSSION_DESTINATIONS = Object.freeze(['note', 'chapter-outline', 'requirement', 'character-change'])
+const DISCUSSION_DESTINATION_LABELS = Object.freeze({
+  note: '便笺',
+  'chapter-outline': '章纲草案',
+  requirement: '本次要求',
+  'character-change': '人物变更',
+})
+const DISCUSSION_CHARACTER_FIELDS = Object.freeze([
+  'arc', 'desire', 'need', 'fear', 'flaw', 'voice', 'secrets', 'relationships', 'notes', 'identity', 'role',
+])
+const DIRECTION_MARKER_RE = /^(?:【|\[|（|\()?\s*(方案|方向|选项|路径)\s*([甲乙丙丁戊己庚辛壬癸A-Za-z0-9一二三四五六七八九十]{1,3})/
 
 function invalid(message, details) {
   return new WorkshopError('invalid-input', message, details)
@@ -148,6 +178,63 @@ function sanitizeInteger(value, label, max) {
   return number
 }
 
+function sanitizeWorldCustom(value) {
+  if (!Array.isArray(value)) throw invalid('world.custom 必须是自定义分类数组。')
+  if (value.length > 40) throw invalid('world.custom 最多 40 个自定义分类。')
+  const ids = new Set()
+  return value.map((raw, index) => {
+    const label = `world.custom[${index}]`
+    const object = asObject(raw, label)
+    checkKeys(object, ['id', ...Object.keys(WORLD_CUSTOM_FIELDS)], label)
+    const out = sanitizeStringFields(
+      Object.fromEntries(Object.entries(object).filter(([key]) => key in WORLD_CUSTOM_FIELDS)),
+      WORLD_CUSTOM_FIELDS, label, { requireAll: true },
+    )
+    out.title = nonEmpty(out.title, `${label}.title`, WORLD_CUSTOM_FIELDS.title)
+    let id = typeof object.id === 'string' ? object.id.trim() : ''
+    if (id && !SAFE_ID_RE.test(id)) throw invalid(`${label}.id 只能包含字母、数字、下划线和连字符。`)
+    if (!id || ids.has(id)) id = `wc_${Date.now().toString(36)}_${index}_${randomShortId(2)}`
+    ids.add(id)
+    return { id, ...out }
+  })
+}
+
+function sanitizeWorld(value) {
+  const object = asObject(value, 'world')
+  checkKeys(object, [...Object.keys(WORLD_FIELDS), 'custom'], 'world')
+  const out = sanitizeStringFields(
+    Object.fromEntries(Object.entries(object).filter(([key]) => key in WORLD_FIELDS)),
+    WORLD_FIELDS, 'world',
+  )
+  if (Object.prototype.hasOwnProperty.call(object, 'custom')) out.custom = sanitizeWorldCustom(object.custom)
+  return out
+}
+
+function sanitizeCharacterAliases(value, label, name) {
+  if (value === undefined || value === null) return []
+  let raw
+  if (Array.isArray(value)) raw = value
+  else if (typeof value === 'string') raw = value.split(/[，,、;；\r\n]+/)
+  else throw invalid(`${label} 必须是字符串数组或文本。`)
+  const out = []
+  const seen = new Set()
+  const nameKey = String(name || '').toLowerCase()
+  for (const item of raw) {
+    if (typeof item !== 'string') throw invalid(`${label} 只能包含字符串。`)
+    const alias = normalizeText(item).replace(/\s+/g, ' ').trim()
+    if (!alias) continue
+    if (alias.length > CHARACTER_FIELDS.aliases) {
+      throw invalid(`${label} 中每个别名不能超过 ${CHARACTER_FIELDS.aliases} 个字符。`)
+    }
+    const key = alias.toLowerCase()
+    if (key === nameKey || seen.has(key)) continue
+    seen.add(key)
+    out.push(alias)
+    if (out.length > CHARACTER_ALIAS_LIMIT) throw invalid(`${label} 最多 ${CHARACTER_ALIAS_LIMIT} 个别名。`)
+  }
+  return out
+}
+
 function sanitizeCharacters(value) {
   if (!Array.isArray(value)) throw invalid('characters 必须是人物数组。')
   if (value.length > 60) throw invalid('characters 最多 60 个。')
@@ -156,8 +243,12 @@ function sanitizeCharacters(value) {
     const label = `characters[${index}]`
     const object = asObject(raw, label)
     checkKeys(object, ['id', ...Object.keys(CHARACTER_FIELDS)], label)
-    const out = sanitizeStringFields(object, CHARACTER_FIELDS, label, { requireAll: true })
+    const out = sanitizeStringFields(
+      Object.fromEntries(Object.entries(object).filter(([key]) => key in CHARACTER_TEXT_FIELDS)),
+      CHARACTER_TEXT_FIELDS, label, { requireAll: true },
+    )
     out.name = nonEmpty(out.name, `${label}.name`, CHARACTER_FIELDS.name)
+    out.aliases = sanitizeCharacterAliases(object.aliases, `${label}.aliases`, out.name)
     let id = typeof object.id === 'string' ? object.id.trim() : ''
     if (id && !SAFE_ID_RE.test(id)) throw invalid(`${label}.id 只能包含字母、数字、下划线和连字符。`)
     if (!id || ids.has(id)) id = `char_${Date.now().toString(36)}_${index}_${randomShortId(2)}`
@@ -235,7 +326,7 @@ function sanitizeChanges(input) {
     out.mode = raw.mode
   }
   if (raw.positioning !== undefined) out.positioning = sanitizeStringFields(raw.positioning, POSITIONING_FIELDS, 'positioning')
-  if (raw.world !== undefined) out.world = sanitizeStringFields(raw.world, WORLD_FIELDS, 'world')
+  if (raw.world !== undefined) out.world = sanitizeWorld(raw.world)
   if (raw.outline !== undefined) {
     const object = asObject(raw.outline, 'outline')
     checkKeys(object, [...Object.keys(OUTLINE_STRINGS), ...Object.keys(OUTLINE_INTEGERS)], 'outline')
@@ -264,6 +355,29 @@ function emptyChapterOutline(chapterId) {
   }
 }
 
+function emptySceneHint(chapterId) {
+  return {
+    chapterId,
+    ...emptyStrings(SCENE_HINT_FIELDS),
+    updatedAt: null,
+  }
+}
+
+function sanitizeStoredSceneHints(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const out = {}
+  for (const [chapterId, raw] of Object.entries(value)) {
+    if (!CHAPTER_ID_RE.test(chapterId) || !raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const hint = emptySceneHint(chapterId)
+    for (const [key, max] of Object.entries(SCENE_HINT_FIELDS)) {
+      hint[key] = typeof raw[key] === 'string' ? raw[key].trim().slice(0, max) : ''
+    }
+    hint.updatedAt = typeof raw.updatedAt === 'string' ? raw.updatedAt : null
+    out[chapterId] = hint
+  }
+  return out
+}
+
 function defaultBlueprint(work) {
   const now = nowIso()
   return {
@@ -274,11 +388,12 @@ function defaultBlueprint(work) {
     createdAt: now,
     updatedAt: now,
     positioning: emptyStrings(POSITIONING_FIELDS),
-    world: emptyStrings(WORLD_FIELDS),
+    world: { ...emptyStrings(WORLD_FIELDS), custom: [] },
     outline: { ...emptyStrings(OUTLINE_STRINGS), plannedChapters: 0, remainingChapters: 0 },
     characters: [],
     volumes: [],
     chapterOutlines: {},
+    sceneHints: {},
     approvals: [],
   }
 }
@@ -290,11 +405,16 @@ function normalizeBlueprint(work, stored) {
     ...base,
     ...stored,
     positioning: { ...base.positioning, ...(stored.positioning || {}) },
-    world: { ...base.world, ...(stored.world || {}) },
+    world: {
+      ...base.world,
+      ...(stored.world || {}),
+      custom: Array.isArray(stored.world?.custom) ? clone(stored.world.custom) : [],
+    },
     outline: { ...base.outline, ...(stored.outline || {}) },
     characters: Array.isArray(stored.characters) ? stored.characters : [],
     volumes: Array.isArray(stored.volumes) ? stored.volumes : [],
     chapterOutlines: stored.chapterOutlines && typeof stored.chapterOutlines === 'object' ? stored.chapterOutlines : {},
+    sceneHints: sanitizeStoredSceneHints(stored.sceneHints),
     approvals: Array.isArray(stored.approvals) ? stored.approvals : [],
   }
 }
@@ -423,6 +543,49 @@ function sortedChapterOutlines(blueprint, chapters) {
     })
 }
 
+function archiveTechniqueChapterRefs(item) {
+  const out = []
+  if (!item || typeof item !== 'object') return out
+  const add = value => {
+    if (typeof value !== 'string') return
+    const chapterId = value.trim()
+    if (chapterId) out.push(chapterId)
+  }
+  add(item.chapterId)
+  if (Array.isArray(item.chapterIds)) item.chapterIds.forEach(add)
+  if (item.source && typeof item.source === 'object') add(item.source.chapterId)
+  if (item.sourceRef && typeof item.sourceRef === 'object') add(item.sourceRef.chapterId)
+  const evidence = Array.isArray(item.evidence)
+    ? item.evidence
+    : (item.evidence && typeof item.evidence === 'object' ? [item.evidence] : [])
+  const links = Array.isArray(item.evidenceLinks) ? item.evidenceLinks : []
+  for (const entry of [...evidence, ...links]) {
+    if (!entry || typeof entry !== 'object') continue
+    add(entry.chapterId)
+    if (Array.isArray(entry.chapterIds)) entry.chapterIds.forEach(add)
+    if (Array.isArray(entry.chapters)) entry.chapters.forEach(add)
+  }
+  return [...new Set(out)]
+}
+
+/**
+ * Archive evidence is allowed only when every referenced chapter exists in the
+ * current catalog and sits at or before the target chapter's catalog position.
+ * Unknown chapter ids are excluded too: without a catalog position we cannot
+ * prove the evidence is not from a future chapter. Techniques without any
+ * chapter reference keep their previous behavior.
+ */
+function archiveTechniqueIsFuture(item, positionById, targetPosition) {
+  if (!(Number.isInteger(targetPosition) && targetPosition >= 0)) return false
+  const chapterIds = archiveTechniqueChapterRefs(item)
+  if (chapterIds.length === 0) return false
+  for (const chapterId of chapterIds) {
+    const position = positionById.get(chapterId)
+    if (position === undefined || position > targetPosition) return true
+  }
+  return false
+}
+
 function publicBlueprint(blueprint, chapters) {
   const out = clone(blueprint)
   delete out.approvals
@@ -481,13 +644,210 @@ function cleanDiscussionInput(input, work) {
   }
 }
 
+function normalizeDiscussionSource(value) {
+  if (value === undefined || value === null || value === '') return 'manual-paste'
+  if (typeof value === 'string') return text(value, 'source', 300) || 'manual-paste'
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    let serialized
+    try {
+      serialized = JSON.stringify(value)
+    } catch {
+      throw invalid('source 必须是可序列化对象。')
+    }
+    if (!serialized || serialized.length > 4000) throw invalid('source 过大。')
+    return JSON.parse(serialized)
+  }
+  throw invalid('source 必须是字符串或对象。')
+}
+
+function stripInlineEdge(value) {
+  return String(value)
+    .trim()
+    .replace(/^(\*\*|__|\*|_|`)+/, '')
+    .replace(/(\*\*|__|\*|_|`)+$/, '')
+    .trim()
+}
+
+function parseDiscussionHeading(rawLine) {
+  const trimmed = rawLine.trim()
+  if (!trimmed) return null
+  let content = trimmed
+  let markdown = false
+  const md = content.match(/^#{1,6}\s+(.+)$/)
+  if (md) {
+    markdown = true
+    content = md[1].trim().replace(/\s+#+\s*$/, '').trim()
+  }
+  content = content.replace(/^(?:[-*+•]\s+|\d+[.、)）]\s*|[一二三四五六七八九十]+[、.．]\s*)/, '')
+  content = stripInlineEdge(content)
+  if (!content) return null
+  const marker = content.match(DIRECTION_MARKER_RE)
+  if (marker) {
+    let rest = content.slice(marker[0].length)
+    let hadClosing = false
+    const close = rest.match(/^\s*(?:】|\]|）|\))/)
+    if (close) {
+      hadClosing = true
+      rest = rest.slice(close[0].length)
+    }
+    const emphasis = rest.match(/^(\*\*|__|\*|_|`)+/)
+    if (emphasis) rest = rest.slice(emphasis[0].length)
+    if (!hadClosing && rest && !/^[\s:：、.．\-—–]/.test(rest)) return null
+    rest = rest.replace(/^\s+/, '').replace(/^[:：、.．\-—–]+\s*/, '')
+    rest = stripInlineEdge(rest)
+    const label = `${marker[1]}${marker[2]}`
+    return { markdown, marker: true, label, title: rest || label }
+  }
+  if (!markdown) return null
+  return { markdown, marker: false, label: '', title: content }
+}
+
+/**
+ * Pure parser for pasted/returned discussion text. No file access and no
+ * model call; callers that need work validation use the service wrapper.
+ */
+export function parseDiscussionReturnText(rawText, options = {}) {
+  if (typeof rawText !== 'string') throw invalid('text 必须是字符串。')
+  const replyText = normalizeText(rawText)
+  if (!replyText.trim()) throw invalid('讨论回复不能为空。')
+  if (replyText.length > DISCUSSION_TEXT_LIMIT) {
+    throw invalid(`讨论回复不能超过 ${DISCUSSION_TEXT_LIMIT} 个字符。`)
+  }
+  const mode = options?.mode === undefined ? 'original' : options.mode
+  if (mode !== 'original' && mode !== 'continuation') {
+    throw invalid('讨论模式只能是 original 或 continuation。')
+  }
+  const source = normalizeDiscussionSource(options?.source)
+
+  const lines = replyText.split('\n')
+  const parsedHeadings = []
+  let markerHeadingCount = 0
+  lines.forEach((line, index) => {
+    const heading = parseDiscussionHeading(line)
+    if (!heading) return
+    parsedHeadings.push({ index, ...heading })
+    if (heading.marker) markerHeadingCount += 1
+  })
+  const headings = markerHeadingCount > 0
+    ? parsedHeadings.filter(item => item.marker)
+    : parsedHeadings
+
+  let rawOptions = []
+  if (headings.length > 0) {
+    if (headings.length > DISCUSSION_OPTION_LIMIT) {
+      throw invalid(`讨论方向最多 ${DISCUSSION_OPTION_LIMIT} 个，请合并后再带回。`, {
+        count: headings.length, maxOptions: DISCUSSION_OPTION_LIMIT,
+      })
+    }
+    rawOptions = headings.map((heading, index) => {
+      const end = index + 1 < headings.length ? headings[index + 1].index : lines.length
+      const body = lines.slice(heading.index + 1, end).join('\n').trim()
+      return {
+        label: heading.label,
+        title: heading.title,
+        text: body || heading.title,
+      }
+    })
+  } else {
+    const blocks = replyText.split(/\n[ \t]*\n+/).map(block => block.trim()).filter(Boolean)
+    if (blocks.length === 0) throw invalid('讨论回复中没有可识别的方向。')
+    if (blocks.length > DISCUSSION_OPTION_LIMIT) {
+      throw invalid(`讨论方向最多 ${DISCUSSION_OPTION_LIMIT} 个，请合并后再带回。`, {
+        count: blocks.length, maxOptions: DISCUSSION_OPTION_LIMIT,
+      })
+    }
+    rawOptions = blocks.map(block => {
+      const firstLine = block.split('\n').find(line => line.trim())?.trim() || ''
+      return {
+        label: '',
+        title: firstLine,
+        text: block,
+      }
+    })
+  }
+
+  const parsedOptions = rawOptions.map((item, index) => {
+    const label = item.label || `选项${index + 1}`
+    const title = item.title || label
+    const optionText = item.text || title
+    if (optionText.length > DISCUSSION_TEXT_LIMIT) {
+      throw invalid(`每个讨论方向不能超过 ${DISCUSSION_TEXT_LIMIT} 个字符。`, { optionId: `opt_${index + 1}` })
+    }
+    return { id: `opt_${index + 1}`, label, title, text: optionText }
+  })
+  if (parsedOptions.length === 0) throw invalid('讨论回复中没有可识别的方向。')
+
+  return {
+    replyText,
+    mode,
+    options: parsedOptions,
+    source,
+    hostRead: 'not-assumed',
+    inputPreserved: true,
+  }
+}
+
+function discussionSourceLabel(source) {
+  if (typeof source === 'string') {
+    const value = source.trim()
+    if (!value || value === 'manual-paste') return '手动粘贴讨论回复'
+    if (value === 'host-session') return '指定会话讨论回复'
+    return value.slice(0, 200)
+  }
+  if (source && typeof source === 'object') {
+    for (const key of ['label', 'title', 'sessionTitle', 'sessionId']) {
+      const value = source[key]
+      if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 200)
+    }
+    if (typeof source.type === 'string' && source.type.trim()) return source.type.trim().slice(0, 200)
+  }
+  return '讨论回复'
+}
+
+function discussionReturnSource(inputSource, selected, destination) {
+  const baseLabel = discussionSourceLabel(inputSource).slice(0, 100)
+  const destinationLabel = `${DISCUSSION_DESTINATION_LABELS[destination]}（${destination}）`
+  return {
+    type: 'discussion',
+    label: `${baseLabel} · 选定「${selected.label}」 · 去向：${destinationLabel}`.slice(0, 200),
+    optionId: selected.id,
+    optionLabel: selected.label,
+    optionTitle: selected.title,
+    destination,
+    origin: 'discussion-return',
+  }
+}
+
+function discussionTitle(value, selected, fallback, max) {
+  if (value !== undefined && value !== null) return nonEmpty(value, 'title', max)
+  const base = String(fallback || selected.title || selected.label || '讨论结论').trim()
+  return base.slice(0, max) || '讨论结论'
+}
+
+function normalizeDiscussionTags(value) {
+  if (value === undefined || value === null) return []
+  let items
+  if (Array.isArray(value)) items = value
+  else if (typeof value === 'string') items = value.split(/[,，、;；\n]+/)
+  else throw invalid('tags 必须是字符串数组或分隔文本。')
+  const tags = []
+  for (const item of items) {
+    if (typeof item !== 'string') throw invalid('tags 只能包含字符串。')
+    const tag = text(item, 'tags', 40)
+    if (tag && !tags.includes(tag)) tags.push(tag)
+    if (tags.length > 20) throw invalid('tags 最多 20 个。')
+  }
+  return tags
+}
+
 /**
  * @param {object} deps
  * @param {ReturnType<import('./store.js').createStore>} deps.store
  * @param {object} deps.knowledge
  * @param {object} deps.analysis
+ * @param {object} [deps.notes]
  */
-export function createBlueprintService({ store, knowledge, analysis }) {
+export function createBlueprintService({ store, knowledge, analysis, notes }) {
   const locks = new KeyedMutex()
 
   const planningDir = workId => join(store.workDir(workId), 'planning')
@@ -525,24 +885,37 @@ export function createBlueprintService({ store, knowledge, analysis }) {
     const wanted = [...new Set(chapterIds)].filter(id => CHAPTER_ID_RE.test(id)).sort((a, b) => Number(a.slice(3)) - Number(b.slice(3)))
     if (wanted.length === 0) return
     let opened = await store.getWork(work.id)
-    const existing = new Set(opened.chapters.map(item => item.id))
+    const maxKnownNumber = () => {
+      let max = 0
+      const consider = id => {
+        const numeric = Number(String(id || '').replace(/^ch_/, ''))
+        if (Number.isFinite(numeric)) max = Math.max(max, numeric)
+      }
+      for (const chapter of opened.chapters) consider(chapter.id)
+      for (const entry of opened.trash || []) {
+        for (const chapter of entry.chapters || []) consider(chapter.id)
+      }
+      return max
+    }
     for (const chapterId of wanted) {
-      if (existing.has(chapterId)) continue
+      if (opened.chapters.some(item => item.id === chapterId)) continue
+      const trashedIds = new Set((opened.trash || []).flatMap(entry => (entry.chapters || []).map(chapter => chapter.id)))
+      if (trashedIds.has(chapterId)) {
+        throw new WorkshopError('chapter-in-trash', `章纲对应的章节 ${chapterId} 在回收站中，请先从回收站恢复，不会自动新建同号章节。`)
+      }
       const target = Number(chapterId.slice(3))
-      const currentMax = opened.chapters.reduce((max, chapter) => Math.max(max, Number(chapter.id.slice(3)) || 0), 0)
+      const currentMax = maxKnownNumber()
       if (currentMax >= target) throw new WorkshopError('chapter-index-conflict', `无法创建 ${chapterId}：章节索引已存在更大的章号。`)
       if (target - currentMax > 300) throw new WorkshopError('chapter-range-too-large', `章纲跨度太大（需要从第 ${currentMax + 1} 章补到 ${target} 章），请先手动新增前面的章节。`)
       const bp = await readCanonical(opened.work)
-      while (opened.chapters.length < target) {
-        const next = opened.chapters.reduce((max, chapter) => Math.max(max, Number(chapter.id.slice(3)) || 0), 0) + 1
+      for (let next = currentMax + 1; next <= target; next += 1) {
         const nextId = `ch_${String(next).padStart(3, '0')}`
         const outline = bp.chapterOutlines[nextId]
         const added = await store.addChapter(work.id, {
           title: outline?.title || `第${next}章`,
           ...(outline?.goal ? { goal: outline.goal } : {}),
         })
-        opened = { ...opened, chapters: added.chapters }
-        existing.add(added.chapter.id)
+        opened = { ...opened, chapters: added.chapters, ...(added.trash ? { trash: added.trash } : {}) }
       }
     }
   }
@@ -599,8 +972,18 @@ export function createBlueprintService({ store, knowledge, analysis }) {
     }
   }
 
-  async function propose(workId, input = {}) {
-    return locks.run(`blueprint:${workId}`, async () => {
+  function withProposals(workId, operation) {
+    return locks.run(`blueprint:${workId}`, () => operation((id, input) => {
+      if (id !== workId) throw invalid('提议作品不匹配')
+      return proposeLocked(id, input)
+    }))
+  }
+
+  function propose(workId, input = {}) {
+    return withProposals(workId, save => save(workId, input))
+  }
+
+  async function proposeLocked(workId, input) {
       const opened = await store.getWork(workId)
       const source = asObject(input, 'proposal')
       checkKeys(source, ['proposalId', 'title', 'kind', 'summary', 'rationale', 'consequences', 'changes', 'knowledgeIds', 'questions'], 'proposal')
@@ -669,7 +1052,6 @@ export function createBlueprintService({ store, knowledge, analysis }) {
       }
       await writeProposals(workId, proposals)
       return { proposal, blueprint: publicBlueprint(blueprint, opened.chapters) }
-    })
   }
 
   async function resolve(workId, proposalId, input = {}) {
@@ -744,6 +1126,37 @@ export function createBlueprintService({ store, knowledge, analysis }) {
         chapters: after.chapters,
         revokedApprovalIds,
       }
+    })
+  }
+
+  async function saveSceneHint(workId, chapterId, input = {}) {
+    return locks.run(`blueprint:${workId}`, async () => {
+      const opened = await store.getWork(workId)
+      const id = typeof chapterId === 'string' ? chapterId.trim() : ''
+      if (!CHAPTER_ID_RE.test(id)) throw invalid('chapterId 必须形如 ch_001。')
+      if (!opened.chapters.some(chapter => chapter.id === id)) {
+        throw new WorkshopError('chapter-not-found', `找不到章节：${id}`)
+      }
+      const source = asObject(input === undefined ? {} : input, 'sceneHint')
+      checkKeys(source, Object.keys(SCENE_HINT_FIELDS), 'sceneHint')
+      const blueprint = await readCanonical(opened.work)
+      const current = blueprint.sceneHints[id] || emptySceneHint(id)
+      const next = {
+        chapterId: id,
+        action: current.action || '',
+        resistance: current.resistance || '',
+        consequence: current.consequence || '',
+        updatedAt: nowIso(),
+      }
+      for (const [key, max] of Object.entries(SCENE_HINT_FIELDS)) {
+        if (!Object.prototype.hasOwnProperty.call(source, key)) continue
+        next[key] = text(source[key] === null ? '' : source[key], `sceneHint.${key}`, max)
+      }
+      blueprint.sceneHints[id] = next
+      blueprint.revision = Number(blueprint.revision || 0) + 1
+      blueprint.updatedAt = next.updatedAt
+      await writeJsonAtomic(blueprintFile(workId), blueprint)
+      return { chapterId: id, sceneHint: { ...next } }
     })
   }
 
@@ -834,6 +1247,214 @@ export function createBlueprintService({ store, knowledge, analysis }) {
       await writeJsonAtomic(discussionsFile(workId), { version: 1, updatedAt: nowIso(), discussions: discussions.slice(-200) })
       return entry
     })
+  }
+
+  async function appendDiscussionReturnRecord(workId, parsed, selected, conclusion, destination) {
+    return locks.run(`blueprint:${workId}`, async () => {
+      const stored = await readJson(discussionsFile(workId), null)
+      const discussions = Array.isArray(stored?.discussions) ? stored.discussions : []
+      const entry = {
+        id: `disc_${Date.now().toString(36)}_${randomShortId(3)}`,
+        round: discussions.length + 1,
+        mode: parsed.mode,
+        authorMessage: `选定「${selected.label}」`,
+        assistantSummary: conclusion,
+        questions: [],
+        observations: [],
+        tradeoffs: [],
+        knowledgeSuggestions: [],
+        origin: 'discussion-return',
+        authorSelected: true,
+        optionId: selected.id,
+        optionLabel: selected.label,
+        destination,
+        createdAt: nowIso(),
+        workId,
+      }
+      discussions.push(entry)
+      await writeJsonAtomic(discussionsFile(workId), {
+        version: 1,
+        updatedAt: nowIso(),
+        discussions: discussions.slice(-200),
+      })
+      return entry
+    })
+  }
+
+  async function parseDiscussionReturn(workId, input = {}) {
+    const opened = await store.getWork(workId)
+    const source = asObject(input, 'discussionReturn')
+    checkKeys(source, ['text', 'source'], 'discussionReturn')
+    const mode = opened.work.kind === 'imported' ? 'continuation' : 'original'
+    return parseDiscussionReturnText(source.text, { mode, source: source.source })
+  }
+
+  async function applyDiscussionReturn(workId, input = {}) {
+    const opened = await store.getWork(workId)
+    const source = asObject(input, 'discussionReturn')
+    checkKeys(source, [
+      'replyText', 'selectedOptionId', 'conclusion', 'destination', 'title', 'chapterId',
+      'characterName', 'field', 'materialType', 'tags', 'source',
+    ], 'discussionReturn')
+    const mode = opened.work.kind === 'imported' ? 'continuation' : 'original'
+    const inputSource = normalizeDiscussionSource(source.source)
+    const parsed = parseDiscussionReturnText(source.replyText, { mode, source: inputSource })
+
+    if (typeof source.selectedOptionId !== 'string' || !source.selectedOptionId.trim()) {
+      throw invalid('selectedOptionId 必须是非空字符串。')
+    }
+    const selectedOptionId = source.selectedOptionId.trim()
+    const matches = parsed.options.filter(item => item.id === selectedOptionId)
+    if (matches.length === 0) {
+      throw new WorkshopError(
+        'discussion-option-not-found',
+        `找不到选定方向：${selectedOptionId}。回复中共解析出 ${parsed.options.length} 个方向。`,
+        { selectedOptionId, optionIds: parsed.options.map(item => item.id) },
+      )
+    }
+    if (matches.length > 1) {
+      throw new WorkshopError(
+        'discussion-option-not-unique',
+        `选定方向 ${selectedOptionId} 命中了多个选项，无法确定作者选择。`,
+        { selectedOptionId, count: matches.length },
+      )
+    }
+    const selected = matches[0]
+
+    const destination = typeof source.destination === 'string' ? source.destination.trim() : ''
+    if (!DISCUSSION_DESTINATIONS.includes(destination)) {
+      throw invalid(`destination 只能是 ${DISCUSSION_DESTINATIONS.join('、')}。`)
+    }
+
+    let conclusion
+    if (source.conclusion === undefined || source.conclusion === null) {
+      conclusion = selected.text
+    } else {
+      if (typeof source.conclusion !== 'string') throw invalid('conclusion 必须是字符串。')
+      conclusion = normalizeText(source.conclusion).trim()
+      if (!conclusion) throw invalid('conclusion 不能为空。')
+    }
+    if (conclusion.length > DISCUSSION_CONCLUSION_LIMIT) {
+      throw invalid(`选定结论不能超过 ${DISCUSSION_CONCLUSION_LIMIT} 个字符；请先在 conclusion 中精简后再保存。`, {
+        length: conclusion.length, max: DISCUSSION_CONCLUSION_LIMIT,
+      })
+    }
+
+    if (destination === 'note') {
+      if (!notes || typeof notes.save !== 'function') {
+        throw new WorkshopError(
+          'notes-unavailable',
+          '当前蓝图服务未注入便笺服务，无法保存为便笺；可改存为本次要求或稍后重试。',
+        )
+      }
+      const chapterId = source.chapterId === undefined || source.chapterId === null
+        ? ''
+        : text(source.chapterId, 'chapterId', 16)
+      if (chapterId && !CHAPTER_ID_RE.test(chapterId)) throw invalid('chapterId 必须形如 ch_001。')
+      const title = discussionTitle(source.title, selected, selected.title || selected.label, 120)
+      const materialType = source.materialType === undefined || source.materialType === null || source.materialType === ''
+        ? 'inspiration'
+        : nonEmpty(source.materialType, 'materialType', 40)
+      const tags = normalizeDiscussionTags(source.tags)
+      const noteSource = discussionReturnSource(inputSource, selected, destination)
+      const saved = await notes.save(workId, {
+        title,
+        text: conclusion,
+        materialType,
+        tags,
+        source: noteSource,
+        ...(chapterId ? { chapterId } : {}),
+      })
+      const note = saved && typeof saved === 'object' && saved.note ? saved.note : saved
+      const discussion = await appendDiscussionReturnRecord(workId, parsed, selected, conclusion, destination)
+      return { destination, persisted: true, canonicalChanged: false, note, discussion }
+    }
+
+    if (destination === 'requirement') {
+      const title = discussionTitle(source.title, selected, selected.title || selected.label, 200)
+      const requirement = {
+        kind: 'excerpt',
+        id: `req_${Date.now().toString(36)}_${randomShortId(3)}`,
+        role: 'requirement',
+        title,
+        text: conclusion,
+        source: discussionReturnSource(inputSource, selected, destination),
+      }
+      return { destination, persisted: false, canonicalChanged: false, requirement }
+    }
+
+    if (destination === 'chapter-outline') {
+      const chapterId = typeof source.chapterId === 'string' ? source.chapterId.trim() : ''
+      if (!CHAPTER_ID_RE.test(chapterId)) throw invalid('chapterId 必须形如 ch_001。')
+      const chapter = opened.chapters.find(item => item.id === chapterId)
+      if (!chapter) throw new WorkshopError('chapter-not-found', `找不到目标章：${chapterId}`)
+      if (conclusion.length > CHAPTER_STRINGS.summary) {
+        throw invalid(`章纲摘要不能超过 ${CHAPTER_STRINGS.summary} 个字符；请先用 conclusion 精简选定结论。`, {
+          length: conclusion.length, max: CHAPTER_STRINGS.summary,
+        })
+      }
+      const order = chapter.order ?? Number(chapterId.slice(3))
+      const title = discussionTitle(
+        source.title,
+        selected,
+        `第${order}章章纲 · ${selected.title || selected.label}`,
+        200,
+      )
+      const { proposal } = await propose(workId, {
+        title,
+        kind: 'chapter',
+        summary: conclusion,
+        rationale: `作者在讨论回复中明确选择了「${selected.label}」（${selected.id}）；本草纲草案只采用该项结论，确认前不写入正式章纲。`,
+        changes: { chapters: [{ chapterId, summary: conclusion }] },
+      })
+      const discussion = await appendDiscussionReturnRecord(workId, parsed, selected, conclusion, destination)
+      return { destination, persisted: true, canonicalChanged: false, proposal, discussion }
+    }
+
+    if (destination === 'character-change') {
+      const characterName = typeof source.characterName === 'string' ? source.characterName.trim() : ''
+      if (!characterName) throw invalid('character-change 需要 characterName。')
+      if (characterName.length > CHARACTER_FIELDS.name) {
+        throw invalid(`characterName 不能超过 ${CHARACTER_FIELDS.name} 个字符。`)
+      }
+      const field = typeof source.field === 'string' ? source.field.trim() : ''
+      if (!DISCUSSION_CHARACTER_FIELDS.includes(field)) {
+        throw invalid(`field 只能是 ${DISCUSSION_CHARACTER_FIELDS.join('、')}。`)
+      }
+      if (conclusion.length > CHARACTER_FIELDS[field]) {
+        throw invalid(`人物字段 ${field} 不能超过 ${CHARACTER_FIELDS[field]} 个字符；请先用 conclusion 精简选定结论。`, {
+          field, length: conclusion.length, max: CHARACTER_FIELDS[field],
+        })
+      }
+      const blueprint = await readCanonical(opened.work)
+      const matching = (blueprint.characters || []).filter(item => item?.name === characterName)
+      if (matching.length === 0) {
+        throw new WorkshopError('character-not-found', `找不到现有的人物：${characterName}`)
+      }
+      if (matching.length > 1) {
+        throw new WorkshopError('character-ambiguous', `正式人物中有多个同名人物：${characterName}，请先消除重名。`)
+      }
+      const characters = clone(blueprint.characters)
+      const target = characters.find(item => item?.name === characterName)
+      target[field] = conclusion
+      const title = discussionTitle(
+        source.title,
+        selected,
+        `${characterName} · ${field} · ${selected.label}`,
+        200,
+      )
+      const { proposal } = await propose(workId, {
+        title,
+        kind: 'blueprint',
+        summary: `人物「${characterName}」的 ${field} 拟按选定结论更新。`,
+        rationale: `作者在讨论回复中明确选择了「${selected.label}」（${selected.id}）；此人物变更草案复制正式人物完整数组，仅改「${characterName}」的 ${field}，确认前不修改正式资料。`,
+        changes: { characters },
+      })
+      const discussion = await appendDiscussionReturnRecord(workId, parsed, selected, conclusion, destination)
+      return { destination, persisted: true, canonicalChanged: false, proposal, discussion }
+    }
+
+    throw invalid(`destination 只能是 ${DISCUSSION_DESTINATIONS.join('、')}。`)
   }
 
   async function getTrial(workId, trialId) {
@@ -987,9 +1608,31 @@ export function createBlueprintService({ store, knowledge, analysis }) {
     return typeof value === 'string' ? value.slice(0, max) : ''
   }
 
+  function compactAliases(value, name) {
+    const raw = Array.isArray(value)
+      ? value
+      : (typeof value === 'string' ? value.split(/[，,、;；\r\n]+/) : [])
+    const out = []
+    const seen = new Set()
+    const nameKey = String(name || '').toLowerCase()
+    for (const item of raw) {
+      if (typeof item !== 'string') continue
+      const alias = item.replace(/\s+/g, ' ').trim().slice(0, CHARACTER_FIELDS.aliases)
+      if (!alias) continue
+      const key = alias.toLowerCase()
+      if (key === nameKey || seen.has(key)) continue
+      seen.add(key)
+      out.push(alias)
+      if (out.length >= CHARACTER_ALIAS_LIMIT) break
+    }
+    return out
+  }
+
   function compactCharacter(character) {
+    const name = trim(character.name, 120)
     return {
-      name: trim(character.name, 120),
+      name,
+      aliases: compactAliases(character.aliases, name),
       role: trim(character.role, 200),
       identity: trim(character.identity, 600),
       desire: trim(character.desire, 800),
@@ -1000,15 +1643,46 @@ export function createBlueprintService({ store, knowledge, analysis }) {
       voice: trim(character.voice, 600),
       relationships: trim(character.relationships, 800),
       secrets: trim(character.secrets, 600),
+      source: 'author-plan',
     }
   }
 
   function compactKnowledge(item) {
-    const out = {}
-    for (const key of KNOWLEDGE_FIELDS) {
-      if (key === 'id' || key === 'scope' || key === 'status') out[key] = item[key]
-      else out[key] = trim(item[key], key === 'practice' ? 1400 : 800)
+    const source = item && typeof item === 'object' ? item : {}
+    const out = { ...source }
+    const limits = {
+      name: 160, dimension: 60, practice: 4000, whenToUse: 2000, effect: 2000, exceptions: 2000,
+      authorNote: 4000, origin: 80, actor: 40, workId: 120, workTitle: 200, feedbackId: 120,
+      feedbackDecision: 30, conflictGroup: 200, evidenceWarning: 300, conditionWarning: 300,
+      autoBlockedReason: 500, sourceLabel: 120,
     }
+    for (const [key, max] of Object.entries(limits)) {
+      if (typeof source[key] === 'string') out[key] = trim(source[key], max)
+    }
+    if (source.id !== undefined) out.id = source.id
+    if (source.scope !== undefined) out.scope = source.scope
+    if (source.status !== undefined) out.status = source.status
+    out.feedbackIds = Array.isArray(source.feedbackIds)
+      ? source.feedbackIds.filter(value => typeof value === 'string').slice(0, 50)
+      : []
+    const rawGenres = Array.isArray(source.genres)
+      ? source.genres
+      : (typeof source.genres === 'string' ? source.genres.split(/[，,、;；\r\n]+/) : [])
+    out.genres = [...new Set(rawGenres
+      .filter(value => typeof value === 'string')
+      .map(value => value.replace(/\s+/g, ' ').trim().slice(0, 40))
+      .filter(Boolean))].slice(0, 24)
+    out.evidenceLinks = Array.isArray(source.evidenceLinks)
+      ? source.evidenceLinks.filter(link => link && typeof link === 'object').slice(0, 100).map(link => ({ ...link }))
+      : []
+    if (Array.isArray(source.evidence)) {
+      out.evidence = source.evidence.slice(0, 20).map(entry => (entry && typeof entry === 'object' ? { ...entry } : entry))
+    }
+    if (typeof source.autoEligible === 'boolean') out.autoEligible = source.autoEligible
+    if (typeof source.needsNarrowing === 'boolean') out.needsNarrowing = source.needsNarrowing
+    if (source.source && typeof source.source === 'object') out.source = { ...source.source }
+    const sourceRef = source.sourceRef !== undefined ? source.sourceRef : source.source
+    out.sourceRef = sourceRef && typeof sourceRef === 'object' ? { ...sourceRef } : null
     return out
   }
 
@@ -1024,12 +1698,20 @@ export function createBlueprintService({ store, knowledge, analysis }) {
     const chapter = opened.chapters.find(item => item.id === chapterId)
     if (!chapter) throw new WorkshopError('chapter-not-found', `找不到章节：${chapterId}`)
     const blueprint = await readCanonical(opened.work)
+    const preserveAuthorText = input.preserveAuthorText === true
+    const authorText = (value, limit) => preserveAuthorText && typeof value === 'string' ? value : trim(value, limit)
     const knowledgeIds = cleanKnowledgeIds(input.knowledgeIds)
+    const excludedKnowledgeIds = cleanTechniqueIds(input.excludedKnowledgeIds, 100)
+    const overrideExceptionIds = cleanTechniqueIds(input.overrideExceptionIds, 100)
+    const excludedKnowledgeSet = new Set(excludedKnowledgeIds)
     const selectedKnowledge = []
+    const pendingManualIds = []
     for (const id of knowledgeIds) {
+      if (excludedKnowledgeSet.has(id) || excludedKnowledgeSet.has(`knowledge:${id}`)) continue
       let item
       try { item = await knowledge.get(id) } catch {
-        throw new WorkshopError('knowledge-not-found', `找不到选中的学徒知识：${id}`)
+        pendingManualIds.push(id)
+        continue
       }
       if (item.status === 'disabled') throw new WorkshopError('knowledge-disabled', `学徒知识「${item.name}」已停用，不能用于试写。`)
       if (item.scope !== 'general' && item.workId !== workId) throw new WorkshopError('knowledge-scope', `学徒知识「${item.name}」属于其他作品，不能用于本作品。`)
@@ -1037,6 +1719,7 @@ export function createBlueprintService({ store, knowledge, analysis }) {
     }
     let anchorText = ''
     let anchorTrialId = ''
+    let anchorVersionId = ''
     if (typeof input.continueFromTrialId === 'string' && input.continueFromTrialId.trim()) {
       const trial = await getTrial(workId, input.continueFromTrialId.trim())
       if (trial.status !== 'confirmed') throw new WorkshopError('trial-not-confirmed', '只有作者已确认的试写才能作为正文起点续写；请先确认试写。')
@@ -1044,22 +1727,29 @@ export function createBlueprintService({ store, knowledge, analysis }) {
       if (!trial.text.trim()) throw new WorkshopError('trial-empty', '这条试写没有正文，无法续写。')
       anchorText = trial.text
       anchorTrialId = trial.id
+      anchorVersionId = trial.versionId || ''
     }
     const outline = outlineFor(blueprint, chapterId)
     const approval = activeApprovals(blueprint).find(item => (item.chapterIds || []).includes(chapterId)) || null
     const ordered = opened.chapters.slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
     const index = ordered.findIndex(item => item.id === chapterId)
+    const catalogPositionById = new Map(ordered.map((item, position) => [item.id, position]))
+    const targetPosition = index >= 0 ? index : (catalogPositionById.get(chapterId) ?? -1)
     const previous = index > 0 ? ordered[index - 1] : null
     let recentText = ''
     let recentChapter = null
     if (previous) {
       try {
         const read = await store.readChapterText(workId, previous.id)
-        recentText = normalizeText(read.text || '').slice(-2200)
-        recentChapter = { id: previous.id, title: previous.title, source: read.source }
+        const text = normalizeText(read.text || '').trim()
+        recentText = text.slice(-2200)
+        recentChapter = { id: previous.id, title: previous.title, source: read.source,
+          versionId: read.versionId || (read.source === 'original' ? 'original' : ''), sourceChars: text.length,
+          ...(read.source === 'original' ? { sourceDigest: read.work?.source?.processedSha256 || '' } : {}) }
       } catch {}
     }
     let archiveStyle = null
+    let archiveStyleSource = null
     let archiveCoverage = ''
     let archiveTechniques = []
     try {
@@ -1067,6 +1757,7 @@ export function createBlueprintService({ store, knowledge, analysis }) {
       archiveCoverage = archive?.honestNote || archive?.summary?.honestNote || ''
       const style = archive?.summary?.style
       if (style && typeof style === 'object') {
+        archiveStyleSource = { capturedAt: archive.summary.generatedAt || '' }
         archiveStyle = {
           narrativeView: trim(style.narrativeView, 800),
           narratorVoice: trim(style.narratorVoice, 800),
@@ -1080,25 +1771,94 @@ export function createBlueprintService({ store, knowledge, analysis }) {
         }
       }
       if (Array.isArray(archive?.summary?.techniques)) {
-        archiveTechniques = archive.summary.techniques.slice(0, 3).map(item => ({
-          name: trim(item.name, 160), practice: trim(item.practice, 600),
-        })).filter(item => item.name)
+        const manualArchiveIds = new Set(knowledgeIds)
+        archiveTechniques = archive.summary.techniques
+          .filter(item => item && typeof item === 'object'
+            && (manualArchiveIds.has(trim(item.id, 120))
+              || !archiveTechniqueIsFuture(item, catalogPositionById, targetPosition)))
+          .slice(0, 40).map((item, index) => {
+          if (!item || typeof item !== 'object') return null
+          const name = trim(item.name, 160)
+          if (!name) return null
+          const evidence = Array.isArray(item.evidence)
+            ? item.evidence.filter(entry => entry && typeof entry === 'object').slice(0, 20).map(entry => ({ ...entry }))
+            : []
+          const first = evidence[0] || {}
+          return {
+            id: trim(item.id, 120) || `archive_${index + 1}`,
+            source: 'archive',
+            sourceLabel: '原书参考',
+            origin: 'archive',
+            actor: '',
+            name,
+            dimension: trim(item.dimension, 60),
+            practice: trim(item.practice, 4000),
+            whenToUse: trim(item.whenToUse, 2000),
+            exceptions: trim(item.exceptions, 2000),
+            effect: trim(item.effect, 2000),
+            scope: 'archive',
+            workId,
+            workTitle: opened.work.title || '',
+            status: 'active',
+            genres: [],
+            conflictGroup: '',
+            feedbackId: '',
+            feedbackIds: [],
+            evidenceLinks: [],
+            evidenceWarning: '',
+            autoEligible: true,
+            autoBlockedReason: '',
+            evidence,
+            updatedAt: item.updatedAt || archive.summary.generatedAt || '',
+            sourceRef: { ...first, chapterId: trim(first.chapterId, 80), quote: trim(first.quote, 1000) },
+            matchPaths: [],
+          }
+        }).filter(Boolean)
       }
     } catch {}
+    for (const id of pendingManualIds) {
+      if (!archiveTechniques.some(item => item.id === id)) {
+        throw new WorkshopError('knowledge-not-found', `找不到选中的学徒知识：${id}`)
+      }
+    }
     const outlineText = [outline?.summary, outline?.action, outline?.motivation, outline?.conflict, outline?.relationships].filter(Boolean).join(' ')
     const characterPool = blueprint.characters || []
     const relevantNames = characterPool.filter(character => character.name && outlineText.includes(character.name)).map(item => item.id)
-    const selectedCharacters = [...new Set([...relevantNames, ...characterPool.map(item => item.id)])]
+    const selectedCharacters = preserveAuthorText ? characterPool : [...new Set([...relevantNames, ...characterPool.map(item => item.id)])]
       .map(id => characterPool.find(item => item.id === id))
       .filter(Boolean).slice(0, 8).map(compactCharacter)
+    const chapterPosition = ordered.findIndex(item => item.id === chapterId) + 1
     const chapterNumber = Number(String(chapterId).replace(/^ch_/, '')) || 0
-    const relevantVolumes = (blueprint.volumes || []).filter(volume => !chapterNumber
-      || !volume.startChapter
-      || (chapterNumber >= volume.startChapter && (!volume.endChapter || chapterNumber <= volume.endChapter)))
+    const blueprintVolumes = blueprint.volumes || []
+    const volumeById = (opened.volumes || []).find(volume => volume.id === (chapter.volumeId || chapter.volume?.id)) || null
+    const rangesAt = position => position > 0 ? blueprintVolumes.filter(volume => {
+      if (!volume.startChapter && !volume.endChapter) return false
+      return (!volume.startChapter || position >= volume.startChapter)
+        && (!volume.endChapter || position <= volume.endChapter)
+    }) : []
+    let matchedVolumes = []
+    let volumeOutlineNotice = ''
+    if (volumeById?.outlineId) {
+      const linked = blueprintVolumes.find(volume => volume.id === volumeById.outlineId)
+      if (linked) matchedVolumes = [linked]
+      else volumeOutlineNotice = `目录卷《${volumeById.title}》关联的卷纲已不存在，请重新选择关联；不会自动改用其他卷纲。`
+    } else {
+      const byPosition = rangesAt(chapterPosition)
+      const byId = rangesAt(chapterNumber)
+      if (byPosition.length > 1) {
+        volumeOutlineNotice = `当前章位于目录第 ${chapterPosition} 章，匹配到多份卷纲（${byPosition.map(volume => `第${volume.order || '?'}卷《${volume.title}》`).join('、')}）。请在目录卷头“卷纲”中明确选择关联，不会自动拼接或改写卷纲。`
+      } else if (byPosition.length === 1 && byId.length === 1 && byPosition[0].id !== byId[0].id) {
+        volumeOutlineNotice = `当前章 ${chapterId} 已移动到目录第 ${chapterPosition} 章，原章号范围与目录位置分别对应不同卷纲。请在目录卷头“卷纲”中明确选择关联，本次不会静默采用其中一份。`
+      } else if (byPosition.length === 1) {
+        matchedVolumes = byPosition
+      }
+    }
+    const relevantVolumes = matchedVolumes
       .slice(0, 5)
       .map(volume => ({
-        order: volume.order, title: trim(volume.title, 200), startChapter: volume.startChapter, endChapter: volume.endChapter,
-        summary: trim(volume.summary, 1800), conflict: trim(volume.conflict, 800), arc: trim(volume.arc, 800),
+        order: volume.order, title: authorText(volume.title, 200), startChapter: volume.startChapter, endChapter: volume.endChapter,
+        summary: authorText(volume.summary, 1800), conflict: authorText(volume.conflict, 800), arc: authorText(volume.arc, 800),
+        ...(preserveAuthorText ? { ending: volume.ending || '' } : {}),
       }))
     return {
       workId,
@@ -1106,49 +1866,77 @@ export function createBlueprintService({ store, knowledge, analysis }) {
       chapterTitle: chapter.title,
       chapterGoal: chapter.goal || '',
       mode: blueprint.mode,
-      positioning: Object.fromEntries(Object.entries(blueprint.positioning || {}).map(([key, value]) => [key, trim(value, 1200)])),
-      world: Object.fromEntries(Object.entries(blueprint.world || {}).map(([key, value]) => [key, trim(value, 1600)])),
+      blueprintUpdatedAt: blueprint.updatedAt,
+      positioning: Object.fromEntries(Object.entries(blueprint.positioning || {}).map(([key, value]) => [key, authorText(value, 1200)])),
+      world: {
+        ...Object.fromEntries(Object.keys(WORLD_FIELDS).map(key => [key, authorText(blueprint.world?.[key], 1600)])),
+        custom: (Array.isArray(blueprint.world?.custom) ? blueprint.world.custom : []).map(item => ({
+          title: authorText(item.title, 80), content: authorText(item.content, 1600),
+        })).filter(item => item.title || item.content),
+      },
       outline: {
-        logline: trim(blueprint.outline?.logline, 1000),
-        mainline: trim(blueprint.outline?.mainline, 2600),
-        ending: trim(blueprint.outline?.ending, 1800),
+        logline: authorText(blueprint.outline?.logline, 1000),
+        mainline: authorText(blueprint.outline?.mainline, 2600),
+        ending: authorText(blueprint.outline?.ending, 1800),
         plannedChapters: blueprint.outline?.plannedChapters || 0,
         remainingChapters: blueprint.outline?.remainingChapters || 0,
-        notes: trim(blueprint.outline?.notes, 1200),
+        notes: authorText(blueprint.outline?.notes, 1200),
       },
       volumes: relevantVolumes,
       characters: selectedCharacters,
       chapterOutline: outline ? {
-        title: trim(outline.title, 200), summary: trim(outline.summary, 1400), goal: trim(outline.goal, 800),
-        action: trim(outline.action, 1800), motivation: trim(outline.motivation, 1000), conflict: trim(outline.conflict, 1000),
-        causality: trim(outline.causality, 1400), relationships: trim(outline.relationships, 1000),
-        readerKnown: trim(outline.readerKnown, 1000), deferredReveal: trim(outline.deferredReveal, 1000),
-        continuity: trim(outline.continuity, 1000), constraints: trim(outline.constraints, 1000),
+        title: authorText(outline.title, 200), summary: authorText(outline.summary, 1400), goal: authorText(outline.goal, 800),
+        action: authorText(outline.action, 1800), motivation: authorText(outline.motivation, 1000), conflict: authorText(outline.conflict, 1000),
+        causality: authorText(outline.causality, 1400), relationships: authorText(outline.relationships, 1000),
+        readerKnown: authorText(outline.readerKnown, 1000), deferredReveal: authorText(outline.deferredReveal, 1000),
+        continuity: authorText(outline.continuity, 1000), constraints: authorText(outline.constraints, 1000),
         calmChapter: outline.calmChapter === true,
+        ...(preserveAuthorText ? { notes: outline.notes || '' } : {}),
       } : null,
       approval: approval ? {
         approvalId: approval.id, chapterIds: approval.chapterIds, constraints: approval.constraints || '',
         note: approval.note || '', approvedAt: approval.approvedAt,
       } : null,
       selectedKnowledge,
+      excludedKnowledgeIds,
+      overrideExceptionIds,
       archiveStyle,
+      archiveStyleSource,
       archiveTechniques,
       archiveCoverage,
+      volumeOutlineNotice,
+      sceneHint: blueprint.sceneHints?.[chapterId]
+        ? {
+            chapterId,
+            action: trim(blueprint.sceneHints[chapterId].action, SCENE_HINT_FIELDS.action),
+            resistance: trim(blueprint.sceneHints[chapterId].resistance, SCENE_HINT_FIELDS.resistance),
+            consequence: trim(blueprint.sceneHints[chapterId].consequence, SCENE_HINT_FIELDS.consequence),
+            updatedAt: blueprint.sceneHints[chapterId].updatedAt || null,
+          }
+        : emptySceneHint(chapterId),
       recentText,
       recentChapter,
       anchorText,
       anchorTrialId,
+      anchorVersionId,
     }
   }
 
   return {
     planningDir,
+    withProposals,
+    async pendingIds(workId) {
+      return (await readProposals(workId)).filter(p => p.status === 'pending').map(p => p.id)
+    },
     getState,
     propose,
     resolve,
     updateCanonical,
+    saveSceneHint,
     approveChapters,
     recordDiscussion,
+    parseDiscussionReturn,
+    applyDiscussionReturn,
     getWritingInputs,
     getTrial,
     createTrial,
@@ -1160,7 +1948,8 @@ export function createBlueprintService({ store, knowledge, analysis }) {
 
 export const BLUEPRINT_LIMITS = Object.freeze({
   POSITIONING_FIELDS, WORLD_FIELDS, OUTLINE_STRINGS, OUTLINE_INTEGERS,
-  CHARACTER_FIELDS, VOLUME_FIELDS, CHAPTER_STRINGS,
+  CHARACTER_FIELDS, VOLUME_FIELDS, CHAPTER_STRINGS, WORLD_CUSTOM_FIELDS, SCENE_HINT_FIELDS,
 })
 
 export { defaultBlueprint, sanitizeChanges }
+export { DISCUSSION_DESTINATIONS, DISCUSSION_CHARACTER_FIELDS }

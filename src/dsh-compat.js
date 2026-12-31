@@ -24,6 +24,51 @@ export function readService(ctx, name) {
   }
 }
 
+export const SESSION_READ_FALLBACK = 'manual-paste'
+
+/**
+ * Report whether the running Host exposes the verified read-only session
+ * query surface. This probe never reads a session: callers must explicitly
+ * pass a chosen session id and still keep manual paste as the fallback.
+ */
+export function probeSessionRead(ctx) {
+  const query = readService(ctx, 'sessionQuery')
+  const has = name => {
+    try {
+      return typeof query?.[name] === 'function'
+    } catch {
+      return false
+    }
+  }
+  const methods = []
+  if (has('listSessions')) methods.push('listSessions')
+  if (has('readSession')) methods.push('readSession')
+  const supported = methods.includes('listSessions') && methods.includes('readSession')
+  if (!supported) {
+    return {
+      capability: 'specified-session-read',
+      supported: false,
+      status: 'unsupported',
+      code: 'unsupported',
+      service: 'sessionQuery',
+      methods,
+      fallback: SESSION_READ_FALLBACK,
+      note: '未检测到可核实的 sessionQuery.listSessions/readSession；不接入猜测性聊天读取，请由作者选择或手动粘贴讨论回复。',
+    }
+  }
+  return {
+    capability: 'specified-session-read',
+    supported: true,
+    status: 'supported',
+    code: 'supported',
+    service: 'sessionQuery',
+    methods,
+    fallback: SESSION_READ_FALLBACK,
+    explicitSessionOnly: true,
+    note: '已核实本机宿主提供 sessionQuery.listSessions/readSession（只读、按指定会话 ID）；本探测不读取任何会话，讨论回填仍保留手动粘贴回退。',
+  }
+}
+
 /** Collect non-fatal DSH incompatibilities so the panel can surface them. */
 export function createCompatTracker() {
   const issues = []

@@ -65,8 +65,8 @@ export function volumeTitleOf(line) {
  * contiguous [start, end) range. A failed detection falls back to one chapter
  * so the author can correct boundaries manually; original bytes are untouched.
  */
-export function splitChapters(rawText) {
-  const text = normalizeText(rawText)
+export function splitChapters(rawText, options = {}) {
+  const text = options?.normalized ? String(rawText ?? '') : normalizeText(rawText)
   if (!text.trim()) throw new WorkshopError('empty-source', '导入内容为空，无法创建作品。')
   const headings = []
   const volumeEvents = []
@@ -159,8 +159,8 @@ export function splitChapters(rawText) {
  * Build an editable marker draft from the current chapters. Stripping the
  * marker lines reproduces the original normalized text exactly.
  */
-export function buildMarkedDraft(originalText, chapters) {
-  const original = normalizeText(originalText)
+export function buildMarkedDraft(originalText, chapters, options = {}) {
+  const original = options?.normalized ? String(originalText ?? '') : normalizeText(originalText)
   const ordered = [...chapters].sort((a, b) => (a.original?.start ?? 0) - (b.original?.start ?? 0))
   const covered = ordered.filter(chapter => chapter.original &&
     Number.isInteger(chapter.original.start) && Number.isInteger(chapter.original.end) &&
@@ -210,9 +210,9 @@ export function sanitizeMarkerTitle(title) {
  * Apply marker-corrected chapter boundaries. Only marker lines may be added
  * or moved; the underlying text must be identical to the saved original.
  */
-export function parseManualMarkedDraft(markedText, originalText) {
+export function parseManualMarkedDraft(markedText, originalText, options = {}) {
   const marked = normalizeText(markedText)
-  const original = normalizeText(originalText)
+  const original = options?.originalNormalized ? String(originalText ?? '') : normalizeText(originalText)
   const lines = marked.split('\n')
   const markerIndexes = new Set()
   const rawParts = []
@@ -369,8 +369,8 @@ function materialHeadingKind(line) {
  * in the source. Sections run until the next explicit material heading or the
  * first chapter/volume heading. The returned text is an exact source slice.
  */
-export function detectExplicitMaterials(rawText) {
-  const text = normalizeText(rawText)
+export function detectExplicitMaterials(rawText, options = {}) {
+  const text = options?.normalized ? String(rawText ?? '') : normalizeText(rawText)
   const lines = text.split('\n')
   const items = []
   let cursor = 0

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { WorkshopError } from './errors.js'
 
 export function nowIso() {
   return new Date().toISOString()
@@ -10,6 +11,22 @@ export function normalizeText(value) {
   return String(value ?? '')
     .replace(/^\uFEFF/, '')
     .replace(/\r\n?/g, '\n')
+}
+
+/** Tokenizer shared by indexing and relevance matching: Chinese bigrams + Latin words. */
+export function searchTokens(text) {
+  const tokens = []
+  const runs = String(text || '').toLowerCase().match(/[a-z0-9_]+|[\u3400-\u9fff]+/g) || []
+  for (const run of runs) {
+    if (/^[a-z0-9_]/.test(run)) {
+      if (run.length >= 2) tokens.push(run)
+    } else if (run.length === 1) {
+      tokens.push(run)
+    } else {
+      for (let index = 0; index < run.length - 1; index += 1) tokens.push(run.slice(index, index + 2))
+    }
+  }
+  return tokens
 }
 
 export function cleanOptionalText(value, field, maxLength) {
@@ -118,3 +135,19 @@ export function clampInteger(value, min, max, fallback) {
 export function stringArray(value) {
   return Array.isArray(value) ? value.filter(item => typeof item === 'string') : []
 }
+
+export function cleanTechniqueIds(value, max = 80) {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) throw new WorkshopError('invalid-input', '写法 ID 列表必须是字符串数组。')
+  const out = []
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.trim()) throw new WorkshopError('invalid-input', '写法 ID 只能包含非空字符串。')
+    const id = item.trim()
+    if (!out.includes(id)) out.push(id)
+  }
+  if (out.length > max) throw new WorkshopError('invalid-input', `一次最多指定 ${max} 条写法 ID。`)
+  return out
+}
+
+// UI 字数口径：与正文编辑器一致，排除所有空白字符。
+export function countWords(text) { return String(text ?? '').replace(/\s/g, '').length }

@@ -28,3 +28,9 @@
 开发时参考了 DeepSeek Harness 自带文档、运行时接口信息以及公开可用的插件接口用法。
 
 以上参考只用于核对当前安装版本的真实接口；本仓库实现为独立编写。`novel-workshop` 自身以 MIT 许可发布。
+
+## 催更姬 0.8.2（MIT，会话引用 API 参考）
+
+- **来源**：mistnest/dsh-cuigengji-plugin，固定提交 `6fbb80da6ec32e61ee421ce5973d329ad6f97ac8`：[workbench/index.tsx](https://github.com/mistnest/dsh-cuigengji-plugin/blob/6fbb80da6ec32e61ee421ce5973d329ad6f97ac8/src/modules/author-ui/workbench/index.tsx#L26-L39)、[shared/composer-quote.ts](https://github.com/mistnest/dsh-cuigengji-plugin/blob/6fbb80da6ec32e61ee421ce5973d329ad6f97ac8/src/modules/author-ui/workbench/shared/composer-quote.ts)。
+- **适配范围**：借鉴会话绑定 → 会话专属 input → insertQuote(text, summary) 的公开接口调用方式及明确成功返回值；在 client.js 中结合现有选段、版本、未保存草稿和作者意见独立实现，不引入上游后台轮询、作品绑定或整套工作台。显式会话无绑定时不改投其他会话；仅明确返回 true 才显示成功。
+- **许可**：MIT，Copyright (c) 2026 mistnest；[上游完整许可证](https://github.com/mistnest/dsh-cuigengji-plugin/blob/6fbb80da6ec32e61ee421ce5973d329ad6f97ac8/LICENSE)。没有 vendored 源码或新增 npm 依赖。源码证明接口使用先例，不等同于本插件已在真实 DSH 环境验收。

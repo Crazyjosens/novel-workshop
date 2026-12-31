@@ -1,4 +1,7 @@
 import { searchTokens } from './context.js'
+import { locateQuoteInChapters } from './evidence.js'
+
+export { locateQuoteInChapters }
 
 // V0.6-07: selection lookup for the writing studio.
 // Reuses the existing blueprint characters/world, cross-chapter memory,
@@ -13,7 +16,8 @@ const CHARACTER_FIELD_LABELS = [
 ]
 
 const WORLD_FIELD_LABELS = [
-  ['setting', '世界背景'], ['rules', '世界规则'], ['factions', '势力'], ['history', '历史'], ['notes', '世界补充'],
+  ['setting', '世界背景'], ['rules', '世界规则'], ['locations', '地点'], ['factions', '势力'],
+  ['abilities', '能力'], ['items', '物品'], ['history', '历史'], ['notes', '世界补充'],
 ]
 
 const ARCHIVE_SECTION_LABELS = {
@@ -135,15 +139,39 @@ export function createSelectionLookup({ store, analysis, blueprint, memory } = {
     const bpCharacters = Array.isArray(bp.characters) ? bp.characters : []
     const world = bp.world && typeof bp.world === 'object' ? bp.world : {}
 
-    let memState = null
-    try { if (memory?.getState) memState = await memory.getState(workId, { includeAll: true }) } catch {}
-    const memoryChapters = Array.isArray(memState?.chapters) ? memState.chapters : []
-    const memoryRecords = memoryChapters.map(item => ({ item, record: item?.record || null })).filter(entry => entry.record)
+    // Only the stored per-chapter records are needed here. Read them directly
+    // when the memory service offers readMemory; getState would also reconcile
+    // threads, load blueprint state and rebuild character snapshots for all
+    // chapters, none of which the selection lookup consumes.
+    let memoryRecords = []
+    try {
+      if (memory?.readMemory) {
+        const memDoc = await memory.readMemory(workId)
+        memoryRecords = ordered.map(chapter => ({
+          item: { chapterId: chapter.id, title: chapter.title || '' },
+          record: memDoc?.chapters?.[chapter.id] || null,
+        })).filter(entry => entry.record)
+      } else if (memory?.getState) {
+        const memState = await memory.getState(workId, { includeAll: true })
+        const memoryChapters = Array.isArray(memState?.chapters) ? memState.chapters : []
+        memoryRecords = memoryChapters.map(item => ({ item, record: item?.record || null })).filter(entry => entry.record)
+      }
+    } catch {}
 
     // 3. Candidate characters: names in the selection, names in archive
     //    character entries, or (no selection, current chapter mode) names that
     //    actually appear in the current chapter text.
+    const currentBody = chapterTexts.filter(item => item.chapterId === chapterId).map(item => item.text).join('\n')
     const selectedText = selection.toLowerCase()
+    const statesByName = new Map()
+    for (const { item, record } of memoryRecords) {
+      for (const entry of record.characters || []) {
+        const name = oneLine(entry?.name, 60)
+        if (!name) continue
+        if (!statesByName.has(name)) statesByName.set(name, [])
+        statesByName.get(name).push({ item, record, entry })
+      }
+    }
     const names = new Map()
     const addName = (rawName, reason) => {
       const name = oneLine(rawName, 60)
@@ -157,18 +185,13 @@ export function createSelectionLookup({ store, analysis, blueprint, memory } = {
         const name = oneLine(character?.name, 60)
         if (name && selectedText.includes(name.toLowerCase())) addName(name, '选段提到')
       }
-      for (const { item, record } of memoryRecords) {
-        for (const entry of record.characters || []) {
-          const name = oneLine(entry?.name, 60)
-          if (name && selectedText.includes(name.toLowerCase())) addName(name, `前情提到（${item.chapterId || record.chapterId || ''}）`)
-        }
+      for (const [name, states] of statesByName) {
+        if (!selectedText.includes(name.toLowerCase())) continue
+        for (const { item, record } of states) addName(name, `前情提到（${item.chapterId || record.chapterId || ''}）`)
       }
     } else {
-      const currentTexts = chapterTexts.filter(item => item.chapterId === chapterId)
-      const haystack = currentTexts.map(item => item.text).join('\n').toLowerCase()
-      const known = new Set()
-      for (const character of bpCharacters) if (character?.name) known.add(oneLine(character.name, 60))
-      for (const { record } of memoryRecords) for (const entry of record.characters || []) if (entry?.name) known.add(oneLine(entry.name, 60))
+      const haystack = currentBody.toLowerCase()
+      const known = new Set([...bpCharacters.map(character => oneLine(character?.name, 60)), ...statesByName.keys()])
       const counts = []
       for (const name of known) {
         if (!name) continue
@@ -189,7 +212,7 @@ export function createSelectionLookup({ store, analysis, blueprint, memory } = {
 
     // 4. Existing archive search (no new index, no model call).
     const archive = { hits: [], coverage: null, honestNote: '', available: false }
-    const query = archiveQuery(selection, chapterTitle, chapterTexts.filter(item => item.chapterId === chapterId).map(item => item.text).join('\n'))
+    const query = archiveQuery(selection, chapterTitle, currentBody)
     if (query && analysis?.searchArchive) {
       try {
         const result = await analysis.searchArchive(workId, query, { limit: 8 })
@@ -225,43 +248,30 @@ export function createSelectionLookup({ store, analysis, blueprint, memory } = {
           if (value) fields.push({ key, label, value })
         }
       }
-      const memoryStates = []
-      for (const { item, record } of memoryRecords) {
-        for (const entry of record.characters || []) {
-          if (oneLine(entry?.name, 60) !== name) continue
-          const quote = oneLine(entry?.source?.quote || entry?.quote || '', 160)
-          memoryStates.push({
-            chapterId: record.chapterId || item.chapterId || '',
-            chapterTitle: record.title || item.title || '',
-            state: oneLine(entry.state, 260), knowledge: oneLine(entry.knowledge, 260),
-            relationships: oneLine(entry.relationships, 220), quote,
-            versionId: entry?.source?.versionId || record.versionId || '',
-          })
-        }
-      }
+      const memoryStates = (statesByName.get(name) || []).slice(0, 8).map(({ item, record, entry }) => ({
+        chapterId: record.chapterId || item.chapterId || '',
+        chapterTitle: record.title || item.title || '',
+        state: oneLine(entry.state, 260), knowledge: oneLine(entry.knowledge, 260),
+        relationships: oneLine(entry.relationships, 220), quote: oneLine(entry.source?.quote || entry.quote, 160),
+        versionId: entry.source?.versionId || record.versionId || '',
+      }))
       if (fields.length === 0 && memoryStates.length === 0 && !reasons.some(reason => reason === '选段提到' || reason === '当前章出现')) continue
-      characters.push({ name, reasons, fields, memory: memoryStates.slice(0, 8) })
+      characters.push({ name, reasons, fields, memory: memoryStates })
     }
 
     // 6. Settings: blueprint world fields + memory world facts, matched by the
     //    same keyword tokens the context service uses.
-    const settingTokens = tokensForMatch(selection || `${chapterTitle} ${oneLine(chapterTexts.filter(item => item.chapterId === chapterId).map(item => item.text).join('\n'), 400)}`)
+    const settingTokens = tokensForMatch(selection || `${chapterTitle} ${oneLine(currentBody, 400)}`)
     const settings = []
-    const settingSeen = new Set()
-    const pushSetting = entry => {
-      const key = `${entry.label}|${entry.text}`
-      if (!entry.text || settingSeen.has(key)) return
-      settingSeen.add(key)
-      settings.push(entry)
-    }
     if (settingTokens.length > 0) {
-      for (const [key, label] of WORLD_FIELD_LABELS) {
-        const value = String(world[key] || '')
-        if (!value.trim()) continue
+      const addWorld = (label, value) => {
         const lower = value.toLowerCase()
         const token = settingTokens.find(item => lower.includes(item))
-        if (!token) continue
-        pushSetting({ kind: 'world', label, text: excerptAt(value, lower.indexOf(token), token.length, 100), source: '世界设定' })
+        if (token) settings.push({ kind: 'world', label, text: excerptAt(value, lower.indexOf(token), token.length, 100), source: '世界设定' })
+      }
+      for (const [key, label] of WORLD_FIELD_LABELS) addWorld(label, String(world[key] || ''))
+      for (const item of (Array.isArray(world.custom) ? world.custom : [])) {
+        addWorld(item?.title || '自定义设定', [item?.title, item?.content].filter(Boolean).join('：'))
       }
       for (const { item, record } of memoryRecords) {
         for (const fact of record.worldFacts || []) {
@@ -269,7 +279,8 @@ export function createSelectionLookup({ store, analysis, blueprint, memory } = {
           if (!body) continue
           const lower = body.toLowerCase()
           if (!settingTokens.some(token => lower.includes(token))) continue
-          pushSetting({
+          settings.push({
+            versionId: fact.source?.versionId || record.versionId || '', itemId: fact.id || '',
             kind: 'memory', label: '前情世界事实', text: oneLine(body, 280), source: '前情整理',
             chapterId: record.chapterId || item.chapterId || '', chapterTitle: record.title || item.title || '',
             quote: oneLine(fact?.source?.quote || fact?.quote || '', 160),
@@ -309,6 +320,11 @@ export function createSelectionLookup({ store, analysis, blueprint, memory } = {
             source: record.source, sourceLabel: record.sourceLabel, versionId: record.versionId,
             start: at, length: matchedText.length, quote: excerptAt(record.text, at, matchedText.length, 38),
             matched: oneLine(matchedText, 40), kind: probe.kind,
+            locator: {
+              chapterId: record.chapterId, chapterTitle: record.chapterTitle, source: 'text',
+              versionId: record.versionId, field: '', start: at, length: matchedText.length,
+              quote: matchedText, verified: true, statusLabel: '已核对：正文逐字命中',
+            },
             ...(probe.character ? { character: probe.character } : {}),
           })
           count += 1
